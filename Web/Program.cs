@@ -1,6 +1,7 @@
 using PeripheralMonitor.Web.Services;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.DataProtection.KeyManagement;
 using Microsoft.AspNetCore.HttpOverrides;
 using Serilog;
 using Serilog.Events;
@@ -34,13 +35,19 @@ try
         o.KnownProxies.Clear();
     });
 
+    var dpBuilder = builder.Services.AddDataProtection()
+        .SetApplicationName("PeripheralMonitor.Web");
     var keyDir = builder.Configuration["DataProtection:KeyDirectory"];
     if (!string.IsNullOrWhiteSpace(keyDir))
     {
         Directory.CreateDirectory(keyDir);
-        builder.Services.AddDataProtection()
-            .PersistKeysToFileSystem(new DirectoryInfo(keyDir))
-            .SetApplicationName("PeripheralMonitor.Web");
+        dpBuilder.PersistKeysToFileSystem(new DirectoryInfo(keyDir));
+    }
+    var dpSecret = builder.Configuration["InternalApiKey"];
+    if (!string.IsNullOrWhiteSpace(dpSecret))
+    {
+        builder.Services.Configure<KeyManagementOptions>(o =>
+            o.XmlEncryptor = new AesGcmXmlEncryptor(dpSecret));
     }
 
     builder.Services.AddAuthentication("Cookies")

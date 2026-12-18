@@ -11,67 +11,66 @@
 
 # Redirect the www subdomain to the bare apex domain (over HTTPS)
 www.monitorhubs.net {
-    redir https://monitorhubs.net{uri} permanent
+	redir https://monitorhubs.net{uri} permanent
 }
 
 monitorhubs.net {
+	# Security headers (HTTPS-only is also a search ranking signal)
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
 
-    # Security headers (HTTPS-only is also a search ranking signal)
-    header {
-        Strict-Transport-Security "max-age=31536000; includeSubDomains"
-        X-Content-Type-Options    "nosniff"
-        Referrer-Policy           "strict-origin-when-cross-origin"
-        -Server
-    }
+	# Keep machine endpoints and admin tools out of search results
+	@noindex path /api/* /monitor /monitor/* /health /seq /seq/* /remote /remote/* /auth/* /download/*
+	header @noindex X-Robots-Tag "noindex, nofollow"
 
-    # Keep machine endpoints and admin tools out of search results
-    @noindex path /api/* /monitor /monitor/* /health /seq /seq/* /remote /remote/* /auth/* /download/*
-    header @noindex X-Robots-Tag "noindex, nofollow"
+	# Images and icons: cache for a week. (Scripts are not versioned, so they keep the default.)
+	@static path *.svg *.png *.ico *.webmanifest
+	header @static Cache-Control "public, max-age=604800"
 
-    # Images and icons: cache for a week. (Scripts are not versioned, so they keep the default.)
-    @static path *.svg *.png *.ico *.webmanifest
-    header @static Cache-Control "public, max-age=604800"
+	# Block direct public access to the internal Server REST API.
+	# All browser traffic goes through pm_web (including authenticated /download/* proxy).
+	handle /api/* {
+		respond 404
+	}
 
-    # Block direct public access to the internal Server REST API.
-    # All browser traffic goes through pm_web (including authenticated /download/* proxy).
-    handle /api/* {
-        respond 404
-    }
+	# Block unauthenticated public access to Seq. Access Seq via SSH tunnel or a dedicated
+	# subdomain protected with Caddy basic_auth and Seq user authentication.
+	@seq path /seq /seq/*
+	handle @seq {
+		respond 404
+	}
 
-    # Block unauthenticated public access to Seq. Access Seq via SSH tunnel or a dedicated
-    # subdomain protected with Caddy basic_auth and Seq user authentication.
-    @seq path /seq /seq/*
-    handle @seq {
-        respond 404
-    }
+	# SignalR hub (agents with JWT auth) — Caddy v2 handles WebSocket upgrades automatically.
+	@monitor path /monitor /monitor/*
+	handle @monitor {
+		reverse_proxy server:5000
+	}
 
-    # SignalR hub (agents with JWT auth) — Caddy v2 handles WebSocket upgrades automatically.
-    @monitor path /monitor /monitor/*
-    handle @monitor {
-        reverse_proxy server:5000
-    }
+	handle /health {
+		reverse_proxy server:5000
+	}
 
-    handle /health {
-        reverse_proxy server:5000
-    }
+	# Guacamole remote desktop gateway
+	# Guacamole's WAR deploys at the /guacamole context path (not root).
+	# handle_path strips the matched "/remote" prefix, and we prepend "/guacamole".
+	handle /remote {
+		redir /remote/ 308
+	}
+	handle_path /remote/* {
+		rewrite * /guacamole{uri}
+		reverse_proxy guacamole:8080 {
+			flush_interval -1
+		}
+	}
 
-    # Guacamole remote desktop gateway
-    # Guacamole's WAR deploys at the /guacamole context path (not root).
-    # handle_path strips the matched "/remote" prefix, and we prepend "/guacamole".
-    handle /remote {
-        redir /remote/ 308
-    }
-    handle_path /remote/* {
-        rewrite * /guacamole{uri}
-        reverse_proxy guacamole:8080 {
-            flush_interval -1
-        }
-    }
+	# Blazor Server dashboard (default) — everything not matched above
+	handle {
+		reverse_proxy web:5001
+	}
 
-    # Blazor Server dashboard (default) — everything not matched above
-    handle {
-        reverse_proxy web:5001
-    }
-
-    encode zstd gzip
+	encode zstd gzip
 }

@@ -1,7 +1,9 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using PeripheralMonitor.Agent.Services;
 using PeripheralMonitor.Server.Controllers;
@@ -301,5 +303,33 @@ public sealed class SecurityAndCoreTests
         Assert.NotNull(principal);
         Assert.Equal(instId, JwtHelper.GetInstitutionId(principal!));
         Assert.Null(JwtHelper.ValidateToken(token, "completely-different-secret-key-at-least-32!"));
+    }
+
+    [Fact]
+    public void DataProtectionXmlEncryptor_RoundTripsAndRejectsTampering()
+    {
+        const string secret = "dp-xml-test-secret-key-at-least-32-chars!";
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["InternalApiKey"] = secret })
+            .Build();
+        var sp = new ServiceCollection().AddSingleton<IConfiguration>(config).BuildServiceProvider();
+
+        var encryptor = new AesGcmXmlEncryptor(secret);
+        var decryptor = new AesGcmXmlDecryptor(sp);
+
+        var original = new XElement("masterKey", new XElement("value", "secret-ring-material"));
+        var encrypted = encryptor.Encrypt(original);
+        Assert.Equal(typeof(AesGcmXmlDecryptor), encrypted.DecryptorType);
+        Assert.DoesNotContain("secret-ring-material", encrypted.EncryptedElement.ToString());
+
+        var roundTripped = decryptor.Decrypt(encrypted.EncryptedElement);
+        Assert.Equal(original.ToString(SaveOptions.DisableFormatting), roundTripped.ToString(SaveOptions.DisableFormatting));
+
+        // Flip a byte in the encrypted payload -> GCM auth tag must reject it
+        var valueEl = encrypted.EncryptedElement.Element("value")!;
+        var raw = Convert.FromBase64String(valueEl.Value);
+        raw[^1] ^= 0xFF;
+        valueEl.Value = Convert.ToBase64String(raw);
+        Assert.ThrowsAny<CryptographicException>(() => decryptor.Decrypt(encrypted.EncryptedElement));
     }
 }

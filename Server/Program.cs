@@ -2,6 +2,8 @@ using System.Text;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.DataProtection.KeyManagement;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.RateLimiting;
@@ -70,6 +72,17 @@ try
 
     CredentialEncryption.Configure(builder.Configuration, builder.Environment.IsProduction());
     var internalApiKey = InternalKeyAuthenticationHandler.ResolveExpectedKey(builder.Configuration);
+
+    var dpBuilder = builder.Services.AddDataProtection()
+        .SetApplicationName("PeripheralMonitor.Server");
+    var dpKeyDir = builder.Configuration["DataProtection:KeyDirectory"];
+    if (!string.IsNullOrWhiteSpace(dpKeyDir))
+    {
+        Directory.CreateDirectory(dpKeyDir);
+        dpBuilder.PersistKeysToFileSystem(new DirectoryInfo(dpKeyDir));
+    }
+    builder.Services.Configure<KeyManagementOptions>(o =>
+        o.XmlEncryptor = new AesGcmXmlEncryptor(internalApiKey));
 
     var jwtKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecret));
 
