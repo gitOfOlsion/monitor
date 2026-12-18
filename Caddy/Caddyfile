@@ -47,11 +47,17 @@ monitorhubs.net {
 	# SignalR hub (agents with JWT auth) — Caddy v2 handles WebSocket upgrades automatically.
 	@monitor path /monitor /monitor/*
 	handle @monitor {
-		reverse_proxy server:5000
+		reverse_proxy server:5000 {
+			lb_try_duration 10s
+			lb_try_interval 500ms
+		}
 	}
 
 	handle /health {
-		reverse_proxy server:5000
+		reverse_proxy server:5000 {
+			lb_try_duration 10s
+			lb_try_interval 500ms
+		}
 	}
 
 	# Guacamole remote desktop gateway
@@ -69,7 +75,10 @@ monitorhubs.net {
 
 	# Blazor Server dashboard (default) — everything not matched above
 	handle {
-		reverse_proxy web:5001
+		reverse_proxy web:5001 {
+			lb_try_duration 10s
+			lb_try_interval 500ms
+		}
 	}
 
 	encode zstd gzip

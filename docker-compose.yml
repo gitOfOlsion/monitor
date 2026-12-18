@@ -62,6 +62,12 @@ services:
       Seq__Url:                         http://seq:5341
     volumes:
       - server_keys:/var/lib/pm-server-keys
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/5000 && printf \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
     networks: [internal]
     expose: ["5000"]
 
@@ -73,7 +79,11 @@ services:
         DOTNET_VERSION: *dotnet-version
     container_name: pm_web
     restart: unless-stopped
-    depends_on: [server, seq]
+    depends_on:
+      server:
+        condition: service_healthy
+      seq:
+        condition: service_started
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       ASPNETCORE_HTTP_PORTS:  ""
@@ -89,6 +99,12 @@ services:
       YandexVerification:     ${YANDEX_VERIFICATION:-}
     volumes:
       - web_keys:/var/lib/pm-web-keys
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/5001 && printf \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
     networks: [internal]
     expose: ["5001"]
 
@@ -96,7 +112,15 @@ services:
     image: caddy:2-alpine
     container_name: pm_caddy
     restart: unless-stopped
-    depends_on: [web, server, seq, guacamole]
+    depends_on:
+      server:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+      seq:
+        condition: service_started
+      guacamole:
+        condition: service_started
     ports:
       - "80:80"
       - "443:443"
