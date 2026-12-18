@@ -43,12 +43,13 @@ try
         Directory.CreateDirectory(keyDir);
         dpBuilder.PersistKeysToFileSystem(new DirectoryInfo(keyDir));
     }
-    var dpSecret = builder.Configuration["InternalApiKey"];
-    if (!string.IsNullOrWhiteSpace(dpSecret))
-    {
-        builder.Services.Configure<KeyManagementOptions>(o =>
-            o.XmlEncryptor = new AesGcmXmlEncryptor(dpSecret));
-    }
+    builder.Services.AddOptions<KeyManagementOptions>()
+        .Configure<IConfiguration>((o, cfg) =>
+        {
+            var dpSecret = cfg["InternalApiKey"];
+            if (!string.IsNullOrWhiteSpace(dpSecret))
+                o.XmlEncryptor = new AesGcmXmlEncryptor(dpSecret);
+        });
 
     builder.Services.AddAuthentication("Cookies")
         .AddCookie("Cookies", o =>
@@ -63,8 +64,11 @@ try
     builder.Services.AddAuthorization();
     builder.Services.AddCascadingAuthenticationState();
 
-    var serverUrl = builder.Configuration["ServerApiUrl"] ?? "http://server:5000";
-    builder.Services.AddHttpClient<ServerApiClient>(c => c.BaseAddress = new Uri(serverUrl));
+    builder.Services.AddHttpClient<ServerApiClient>((sp, c) =>
+    {
+        var serverUrl = sp.GetRequiredService<IConfiguration>()["ServerApiUrl"] ?? "http://server:5000";
+        c.BaseAddress = new Uri(serverUrl);
+    });
     builder.Services.AddScoped<RealtimeService>();
     builder.Services.AddScoped<TimeZoneService>();
 

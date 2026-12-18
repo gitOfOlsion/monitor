@@ -1,6 +1,7 @@
 @inherits LayoutComponentBase
 @inject NavigationManager Nav
 @inject ServerApiClient Api
+@inject AuthenticationStateProvider AuthState
 @implements IDisposable
 
 @* Everything in this layout is behind sign-in (or is the 404 page): keep it out of search results. *@
@@ -131,17 +132,22 @@
 
     protected override async Task OnInitializedAsync()
     {
-        // Resolve which feature-gated nav items to show for this user's institution.
-        // SuperAdmin's /mine returns all features enabled; InstitutionAdmin gets their
-        // institution's resolved flags. Viewers get 403 (caught) and see nothing extra.
-        try
-        {
-            var mine = await Api.GetMyFeaturesAsync();
-            _reportsEnabled = mine?.FirstOrDefault(f => f.Key == "reports")?.Effective ?? false;
-        }
-        catch { _reportsEnabled = false; }
+        var state = await AuthState.GetAuthenticationStateAsync();
+        var user = state.User;
+        if (user.Identity?.IsAuthenticated != true) return;
 
-        // Unread contact-message badge (SuperAdmin only; returns 0 for everyone else).
-        _unreadMessages = await Api.GetContactUnreadCountAsync();
+        var role = user.FindFirst(System.Security.Claims.ClaimTypes.Role)?.Value;
+        if (role is "SuperAdmin" or "InstitutionAdmin")
+        {
+            try
+            {
+                var mine = await Api.GetMyFeaturesAsync();
+                _reportsEnabled = mine?.FirstOrDefault(f => f.Key == "reports")?.Effective ?? false;
+            }
+            catch { _reportsEnabled = false; }
+        }
+
+        if (role == "SuperAdmin")
+            _unreadMessages = await Api.GetContactUnreadCountAsync();
     }
 }

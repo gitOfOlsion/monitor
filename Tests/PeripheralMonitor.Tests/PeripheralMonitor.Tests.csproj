@@ -5,6 +5,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="$(AspNetCoreVersion)" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.1">
@@ -16,6 +17,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\Shared\PeripheralMonitor.Shared.csproj" />
     <ProjectReference Include="..\..\Server\PeripheralMonitor.Server.csproj" />
+    <ProjectReference Include="..\..\Web\PeripheralMonitor.Web.csproj" />
     <ProjectReference Include="..\..\Agent\PeripheralMonitor.Agent.csproj" />
   </ItemGroup>
 </Project>
