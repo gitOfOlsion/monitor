@@ -19,11 +19,12 @@ public sealed class DemoService
     private readonly IDbContextFactory<AppDbContext> _db;
     private readonly UserManager<AppUser> _userMgr;
     private readonly FeatureService _features;
+    private readonly MetricsService _metrics;
     private readonly ILogger<DemoService> _log;
 
     public DemoService(IDbContextFactory<AppDbContext> db, UserManager<AppUser> userMgr,
-                       FeatureService features, ILogger<DemoService> log)
-    { _db = db; _userMgr = userMgr; _features = features; _log = log; }
+                       FeatureService features, MetricsService metrics, ILogger<DemoService> log)
+    { _db = db; _userMgr = userMgr; _features = features; _metrics = metrics; _log = log; }
 
     /// <summary>Create a demo institution + admin. Returns the username on success.</summary>
     public async Task<(bool ok, string? error)> CreateDemoAsync(
@@ -101,24 +102,38 @@ public sealed class DemoService
         await using var db = await _db.CreateDbContextAsync();
         var now = DateTime.UtcNow;
         var toPurge = await db.Institutions
+            .AsNoTracking()
             .Where(i => i.IsDemo && i.PurgeAt != null && i.PurgeAt < now)
+            .Select(i => new { i.Id, i.Name })
             .ToListAsync();
 
         foreach (var inst in toPurge)
         {
-            // Remove users, agents, events, feature flags, then the institution.
-            var users = await db.Users.Where(u => u.InstitutionId == inst.Id).ToListAsync();
-            foreach (var u in users) await _userMgr.DeleteAsync(u);
+            // Fetch only user IDs (untracked) so deleting via UserManager's own DbContext
+            // does not conflict with EF Core relationship fix-up on this factory context.
+            var userIds = await db.Users.AsNoTracking()
+                .Where(u => u.InstitutionId == inst.Id)
+                .Select(u => u.Id)
+                .ToListAsync();
+            foreach (var uid in userIds)
+            {
+                var u = await _userMgr.FindByIdAsync(uid);
+                if (u != null) await _userMgr.DeleteAsync(u);
+            }
 
-            var agents = await db.Agents.Where(a => a.InstitutionId == inst.Id).Select(a => a.Id).ToListAsync();
+            var agents = await db.Agents.AsNoTracking()
+                .Where(a => a.InstitutionId == inst.Id)
+                .Select(a => a.Id)
+                .ToListAsync();
             if (agents.Count > 0)
             {
                 await db.DeviceEvents.Where(e => agents.Contains(e.AgentId)).ExecuteDeleteAsync();
+                await db.FeatureFlags.Where(f => f.Scope == "Agent" && agents.Contains(f.ScopeId)).ExecuteDeleteAsync();
                 await db.Agents.Where(a => a.InstitutionId == inst.Id).ExecuteDeleteAsync();
+                foreach (var aid in agents) _metrics.Remove(aid);
             }
             await db.FeatureFlags.Where(f => f.Scope == "Institution" && f.ScopeId == inst.Id).ExecuteDeleteAsync();
-            db.Institutions.Remove(inst);
-            await db.SaveChangesAsync();
+            await db.Institutions.Where(i => i.Id == inst.Id).ExecuteDeleteAsync();
             _log.LogInformation("Purged expired demo institution '{Inst}' ({Id})", inst.Name, inst.Id);
         }
     }
@@ -126,7 +141,7 @@ public sealed class DemoService
     private static string MakeSlug(string name)
     {
         var s = new string(name.ToLowerInvariant()
-            .Select(c => char.IsLetterOrDigit(c) ? c : '-').ToArray());
+            .Select(c => char.IsAsciiLetterOrDigit(c) ? c : '-').ToArray());
         while (s.Contains("--")) s = s.Replace("--", "-");
         return s.Trim('-') is { Length: > 0 } t ? t : "demo";
     }

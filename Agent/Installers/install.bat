@@ -8,7 +8,8 @@
 net session >nul 2>&1
 if %errorlevel% neq 0 (
     echo Requesting Administrator privileges...
-    powershell -Command "Start-Process '%~f0' -Verb RunAs"
+    set "PM_SELF=%~f0"
+    powershell -NoProfile -Command "Start-Process -FilePath $env:PM_SELF -Verb RunAs"
     exit /b
 )
 
@@ -21,10 +22,16 @@ echo ═════════════════════════
 echo.
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1"
+set "RC=%errorlevel%"
 
 echo.
 echo ══════════════════════════════════════════════════
-echo   Done. You can close this window.
+if "%RC%"=="0" (
+    echo   Done. You can close this window.
+) else (
+    echo   Installation failed with exit code %RC%.
+)
 echo ══════════════════════════════════════════════════
 echo.
 pause
+exit /b %RC%

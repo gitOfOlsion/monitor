@@ -12,7 +12,7 @@ services:
     environment:
       POSTGRES_DB:       peripheral_monitor
       POSTGRES_USER:     pm_user
-      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -48,17 +48,16 @@ services:
         condition: service_started
     environment:
       ASPNETCORE_ENVIRONMENT:           Production
-      ConnectionStrings__Postgres:      "Host=db;Port=5432;Database=peripheral_monitor;Username=pm_user;Password=${DB_PASSWORD}"
-      Jwt__Secret:                      ${JWT_SECRET}
-      SuperAdminPassword:               ${SUPER_ADMIN_PASSWORD}
+      ConnectionStrings__Postgres:      "Host=db;Port=5432;Database=peripheral_monitor;Username=pm_user;Password=${DB_PASSWORD:?DB_PASSWORD is required}"
+      Jwt__Secret:                      ${JWT_SECRET:?JWT_SECRET is required}
+      InternalApiKey:                   ${INTERNAL_API_KEY:-${JWT_SECRET:?JWT_SECRET is required}}
+      SuperAdminPassword:               ${SUPER_ADMIN_PASSWORD:?SUPER_ADMIN_PASSWORD is required}
       PublicUrl:                        ${PUBLIC_URL:-https://monitorhubs.net}
-      GuacamoleSecret:                  ${GUACAMOLE_SECRET}
-      GuacamoleJsonKey:                 ${GUACAMOLE_JSON_KEY}
+      GuacamoleSecret:                  ${GUACAMOLE_SECRET:?GUACAMOLE_SECRET is required}
+      GuacamoleJsonKey:                 ${GUACAMOLE_JSON_KEY:?GUACAMOLE_JSON_KEY is required}
       Seq__Url:                         http://seq:5341
     networks: [internal]
     expose: ["5000"]
-    ports:
-      - "5001:5001/udp"   # UDP multicast discovery from LAN agents
 
   web:
     build:
@@ -72,6 +71,8 @@ services:
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       ServerApiUrl:           http://server:5000
+      InternalApiKey:         ${INTERNAL_API_KEY:-${JWT_SECRET:?JWT_SECRET is required}}
+      DataProtection__KeyDirectory: /var/lib/pm-web-keys
       Seq__Url:               http://seq:5341
       # Public origin used for canonical URLs, the sitemap and social previews
       PublicUrl:              ${PUBLIC_URL:-https://monitorhubs.net}
@@ -79,6 +80,8 @@ services:
       GoogleSiteVerification: ${GOOGLE_SITE_VERIFICATION:-}
       BingSiteVerification:   ${BING_SITE_VERIFICATION:-}
       YandexVerification:     ${YANDEX_VERIFICATION:-}
+    volumes:
+      - web_keys:/var/lib/pm-web-keys
     networks: [internal]
     expose: ["5001"]
 
@@ -86,7 +89,7 @@ services:
     image: caddy:2-alpine
     container_name: pm_caddy
     restart: unless-stopped
-    depends_on: [web, server, seq]
+    depends_on: [web, server, seq, guacamole]
     ports:
       - "80:80"
       - "443:443"
@@ -103,8 +106,8 @@ services:
   # authentication and Windows machines with UserAuthentication=1 refuse all connections.
   guacd:
     build:
-      context: .
-      dockerfile: Guacamole/guacd.Dockerfile
+      context: ./Guacamole
+      dockerfile: guacd.Dockerfile
     image: pm_guacd
     container_name: pm_guacd
     restart: unless-stopped
@@ -113,7 +116,7 @@ services:
     networks: [internal]
 
   guacamole:
-    image: guacamole/guacamole:latest
+    image: guacamole/guacamole:1.5.5
     container_name: pm_guacamole
     restart: unless-stopped
     depends_on: [guacd]
@@ -123,10 +126,10 @@ services:
       # JSON auth lets our server generate signed, encrypted, ephemeral connection
       # tokens - NO Guacamole user database needed, no login screen, no admin user.
       # JSON_SECRET_KEY must be exactly 32 hex digits (128 bits).
-      JSON_SECRET_KEY:   ${GUACAMOLE_JSON_KEY}
+      JSON_SECRET_KEY:   ${GUACAMOLE_JSON_KEY:?GUACAMOLE_JSON_KEY is required}
       GUACAMOLE_HOME:    /guacamole-home
     volumes:
-      - ./Guacamole:/guacamole-home:ro
+      - ./Guacamole/guacamole.properties:/guacamole-home/guacamole.properties:ro
     networks: [internal]
     expose: ["8080"]
 
@@ -135,6 +138,7 @@ volumes:
   seq_data:
   caddy_data:
   caddy_config:
+  web_keys:
 
 networks:
   internal:

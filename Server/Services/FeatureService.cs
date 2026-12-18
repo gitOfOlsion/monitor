@@ -145,9 +145,26 @@ public sealed class FeatureService
 
         if (existing == null)
         {
+            // If saving config without an explicit Enabled value, preserve the currently effective
+            // inherited/default state instead of silently defaulting Enabled to false.
+            bool initialEnabled;
+            if (req.Enabled.HasValue)
+            {
+                initialEnabled = req.Enabled.Value;
+            }
+            else if (req.Scope == "Agent")
+            {
+                initialEnabled = await IsEnabledAsync(req.FeatureKey, req.ScopeId);
+            }
+            else
+            {
+                initialEnabled = FeatureCatalog.Find(req.FeatureKey)!.DefaultEnabled;
+            }
+
             existing = new FeatureFlagEntity
             {
-                FeatureKey = req.FeatureKey, Scope = req.Scope, ScopeId = req.ScopeId
+                FeatureKey = req.FeatureKey, Scope = req.Scope, ScopeId = req.ScopeId,
+                Enabled = initialEnabled
             };
             db.FeatureFlags.Add(existing);
         }

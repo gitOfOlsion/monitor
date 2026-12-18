@@ -14,7 +14,7 @@ COPY Agent/  Agent/
 RUN dotnet publish Agent/PeripheralMonitor.Agent.csproj \
     -c Release -r linux-x64 --self-contained false -o /app/publish
 
-FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION} AS runtime
+FROM mcr.microsoft.com/dotnet/runtime:${DOTNET_VERSION} AS runtime
 WORKDIR /app
 COPY --from=build /app/publish .
 ENTRYPOINT ["dotnet", "PeripheralMonitor.Agent.dll"]

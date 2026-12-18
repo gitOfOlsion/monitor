@@ -1,6 +1,10 @@
 using System.Text;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using PeripheralMonitor.Server.Data;
@@ -23,6 +27,13 @@ try
            .WriteTo.Console(outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] {Message:lj}{NewLine}{Exception}")
            .WriteTo.Seq(ctx.Configuration["Seq:Url"] ?? "http://seq:5341"));
 
+    builder.Services.Configure<ForwardedHeadersOptions>(o =>
+    {
+        o.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+        o.KnownIPNetworks.Clear();
+        o.KnownProxies.Clear();
+    });
+
     builder.Services.AddDbContextFactory<AppDbContext>(o =>
         o.UseNpgsql(builder.Configuration.GetConnectionString("Postgres")));
 
@@ -30,20 +41,52 @@ try
     {
         o.Password.RequireDigit = true; o.Password.RequiredLength = 8;
         o.Password.RequireNonAlphanumeric = false; o.SignIn.RequireConfirmedAccount = false;
+        o.Lockout.AllowedForNewUsers = true;
+        o.Lockout.MaxFailedAccessAttempts = 5;
+        o.Lockout.DefaultLockoutTimeSpan = TimeSpan.FromMinutes(10);
     })
     .AddEntityFrameworkStores<AppDbContext>().AddDefaultTokenProviders();
 
-    var jwtSecret = builder.Configuration["Jwt:Secret"]
-        ?? throw new InvalidOperationException("Jwt:Secret required");
+    // Prevent Identity cookie scheme from turning API 401/403 into 302 redirects to /Account/AccessDenied.
+    builder.Services.ConfigureApplicationCookie(o =>
+    {
+        o.Events.OnRedirectToLogin = ctx =>
+        {
+            ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return Task.CompletedTask;
+        };
+        o.Events.OnRedirectToAccessDenied = ctx =>
+        {
+            ctx.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return Task.CompletedTask;
+        };
+    });
+
+    var jwtSecret = builder.Configuration["Jwt:Secret"];
+    if (string.IsNullOrWhiteSpace(jwtSecret) || jwtSecret.Length < 32)
+        throw new InvalidOperationException("Jwt:Secret must be configured and at least 32 characters.");
+    if (builder.Environment.IsProduction() && jwtSecret.Contains("CHANGE_TO", StringComparison.OrdinalIgnoreCase))
+        throw new InvalidOperationException("Jwt:Secret cannot use the placeholder value in Production.");
+
+    CredentialEncryption.Configure(builder.Configuration, builder.Environment.IsProduction());
+    var internalApiKey = InternalKeyAuthenticationHandler.ResolveExpectedKey(builder.Configuration);
+
     var jwtKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecret));
 
     builder.Services.AddAuthentication(o => { o.DefaultAuthenticateScheme = "Smart"; o.DefaultChallengeScheme = "Smart"; })
         .AddPolicyScheme("Smart", "Smart", o =>
         {
             o.ForwardDefaultSelector = ctx =>
-                ctx.Request.Path.StartsWithSegments("/monitor") || ctx.Request.Path.StartsWithSegments("/api/agent")
-                    ? JwtBearerDefaults.AuthenticationScheme : IdentityConstants.ApplicationScheme;
+            {
+                if (ctx.Request.Headers.ContainsKey(InternalKeyAuthenticationHandler.HeaderName))
+                    return InternalKeyAuthenticationHandler.SchemeName;
+                if (ctx.Request.Path.StartsWithSegments("/monitor"))
+                    return JwtBearerDefaults.AuthenticationScheme;
+                return IdentityConstants.ApplicationScheme;
+            };
         })
+        .AddScheme<AuthenticationSchemeOptions, InternalKeyAuthenticationHandler>(
+            InternalKeyAuthenticationHandler.SchemeName, _ => { })
         .AddJwtBearer(o =>
         {
             o.TokenValidationParameters = new TokenValidationParameters
@@ -65,6 +108,24 @@ try
         });
 
     builder.Services.AddAuthorization(o => o.AddPolicy("AgentOrDashboard", p => p.RequireAuthenticatedUser()));
+
+    builder.Services.AddRateLimiter(o =>
+    {
+        o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+        o.AddFixedWindowLimiter("auth", opt =>
+        {
+            opt.PermitLimit = 20;
+            opt.Window = TimeSpan.FromMinutes(1);
+            opt.QueueLimit = 0;
+        });
+        o.AddFixedWindowLimiter("public-form", opt =>
+        {
+            opt.PermitLimit = 10;
+            opt.Window = TimeSpan.FromMinutes(1);
+            opt.QueueLimit = 0;
+        });
+    });
+
     builder.Services.AddSignalR(o =>
     {
         o.EnableDetailedErrors = builder.Environment.IsDevelopment();
@@ -75,10 +136,13 @@ try
     });
     builder.Services.AddCors(o => o.AddPolicy("Dev", p =>
         p.AllowAnyMethod().AllowAnyHeader().SetIsOriginAllowed(_ => true).AllowCredentials()));
-    builder.Services.AddScoped<AgentService>();
+
+    // AgentService only depends on singletons (IDbContextFactory, IConfiguration, MetricsService, ILogger),
+    // so registering it as Singleton avoids captive-dependency crashes with BackgroundServices.
+    builder.Services.AddSingleton<MetricsService>();
+    builder.Services.AddSingleton<AgentService>();
     builder.Services.AddSingleton<AgentConnectionRegistry>();
     builder.Services.AddSingleton<TunnelManager>();
-    builder.Services.AddSingleton<MetricsService>();
     builder.Services.AddHttpClient();
     builder.Services.AddScoped<UserService>();
     builder.Services.AddScoped<FeatureService>();
@@ -87,7 +151,9 @@ try
     builder.Services.AddScoped<ContactService>();
     builder.Services.AddScoped<AuditService>();
     builder.Services.AddSingleton<AgentPackageService>();
-    builder.Services.AddHostedService<DiscoveryHostedService>();
+
+    if (builder.Configuration.GetValue<bool>("Discovery:Enabled", defaultValue: false))
+        builder.Services.AddHostedService<DiscoveryHostedService>();
     builder.Services.AddHostedService<OfflineDetectorService>();
     builder.Services.AddHostedService<DemoPurgeService>();
     builder.Services.AddControllers().AddJsonOptions(o =>
@@ -100,26 +166,26 @@ try
         var db      = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         var userMgr = scope.ServiceProvider.GetRequiredService<UserManager<AppUser>>();
         var roleMgr = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole>>();
-        // EnsureCreated works without migration files — creates tables from model directly.
-        // Switch to MigrateAsync once you generate migrations with:
-        //   dotnet ef migrations add InitialCreate --project Server --startup-project Server
         await db.Database.EnsureCreatedAsync();
 
-        // Add new hardware columns to existing deployments (EnsureCreated won't do this).
-        // Using raw SQL with IF NOT EXISTS is safe to run on every startup.
+        // Add new columns/tables to existing deployments safely on startup.
         var conn = db.Database.GetDbConnection();
         await conn.OpenAsync();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
             CREATE EXTENSION IF NOT EXISTS pgcrypto;
-            ALTER TABLE ""agents"" ADD COLUMN IF NOT EXISTS ""CpuName""  TEXT;
-            ALTER TABLE ""agents"" ADD COLUMN IF NOT EXISTS ""CpuCores"" INTEGER;
-            ALTER TABLE ""agents"" ADD COLUMN IF NOT EXISTS ""RamMb""    BIGINT;
-            ALTER TABLE ""agents"" ADD COLUMN IF NOT EXISTS ""DiskInfo"" TEXT;
-            ALTER TABLE ""agents"" ADD COLUMN IF NOT EXISTS ""Subgroup"" TEXT;
-            ALTER TABLE ""institutions"" ADD COLUMN IF NOT EXISTS ""IsDemo"" BOOLEAN NOT NULL DEFAULT FALSE;
-            ALTER TABLE ""institutions"" ADD COLUMN IF NOT EXISTS ""ExpiresAt"" TIMESTAMPTZ;
-            ALTER TABLE ""institutions"" ADD COLUMN IF NOT EXISTS ""PurgeAt"" TIMESTAMPTZ;
+            ALTER TABLE ""agents"" ADD COLUMN IF NOT EXISTS ""CpuName""      TEXT;
+            ALTER TABLE ""agents"" ADD COLUMN IF NOT EXISTS ""CpuCores""     INTEGER;
+            ALTER TABLE ""agents"" ADD COLUMN IF NOT EXISTS ""RamMb""        BIGINT;
+            ALTER TABLE ""agents"" ADD COLUMN IF NOT EXISTS ""DiskInfo""     TEXT;
+            ALTER TABLE ""agents"" ADD COLUMN IF NOT EXISTS ""Subgroup""     TEXT;
+            ALTER TABLE ""agents"" ADD COLUMN IF NOT EXISTS ""LoggedInUser"" TEXT;
+            ALTER TABLE ""institutions"" ADD COLUMN IF NOT EXISTS ""IsDemo""               BOOLEAN NOT NULL DEFAULT FALSE;
+            ALTER TABLE ""institutions"" ADD COLUMN IF NOT EXISTS ""ExpiresAt""            TIMESTAMPTZ;
+            ALTER TABLE ""institutions"" ADD COLUMN IF NOT EXISTS ""PurgeAt""              TIMESTAMPTZ;
+            ALTER TABLE ""institutions"" ADD COLUMN IF NOT EXISTS ""RdpUsername""          TEXT;
+            ALTER TABLE ""institutions"" ADD COLUMN IF NOT EXISTS ""RdpPasswordEncrypted"" TEXT;
+            ALTER TABLE ""institutions"" ADD COLUMN IF NOT EXISTS ""RdpDomain""            TEXT;
             ALTER TABLE ""device_events"" ADD COLUMN IF NOT EXISTS ""EventId"" UUID NOT NULL DEFAULT gen_random_uuid();
             CREATE UNIQUE INDEX IF NOT EXISTS ""IX_device_events_EventId"" ON ""device_events"" (""EventId"");
             CREATE TABLE IF NOT EXISTS ""feature_flags"" (
@@ -148,12 +214,10 @@ try
             );
             CREATE INDEX IF NOT EXISTS ""IX_contact_messages_created"" ON ""contact_messages"" (""CreatedAt"");
             CREATE INDEX IF NOT EXISTS ""IX_contact_messages_isread"" ON ""contact_messages"" (""IsRead"");
+            SELECT setval(pg_get_serial_sequence('device_categories', 'Id'), COALESCE((SELECT MAX(""Id"") FROM device_categories), 1), true);
         ";
         await cmd.ExecuteNonQueryAsync();
 
-        // EnsureCreated only runs HasData seeding for a BRAND NEW database — it won't
-        // retroactively add new categories to an existing one. This keeps existing
-        // deployments in sync without requiring a volume wipe whenever a category is added.
         var existingCatNames = await db.DeviceCategories.Select(c => c.Name).ToListAsync();
         var categoriesToEnsure = new (string Name, string Icon, string Description)[]
         {
@@ -185,17 +249,53 @@ try
         foreach (var role in new[] { "SuperAdmin", "InstitutionAdmin", "Viewer" })
             if (!await roleMgr.RoleExistsAsync(role)) await roleMgr.CreateAsync(new IdentityRole(role));
 
-        var adminPass = app.Configuration["SuperAdminPassword"] ?? "Admin@1234!";
+        var adminPass = app.Configuration["SuperAdminPassword"];
+        if (string.IsNullOrWhiteSpace(adminPass))
+        {
+            if (app.Environment.IsProduction())
+                throw new InvalidOperationException("SuperAdminPassword must be configured in Production.");
+            adminPass = "Admin@1234!";
+        }
         if (await userMgr.FindByNameAsync("superadmin") == null)
         {
             var admin = new AppUser { UserName = "superadmin", Email = "admin@local", Role = "SuperAdmin" };
-            if ((await userMgr.CreateAsync(admin, adminPass)).Succeeded)
-                await userMgr.AddToRoleAsync(admin, "SuperAdmin");
+            var createRes = await userMgr.CreateAsync(admin, adminPass);
+            if (!createRes.Succeeded)
+            {
+                var errs = string.Join("; ", createRes.Errors.Select(e => e.Description));
+                throw new InvalidOperationException($"Failed to seed SuperAdmin user: {errs}");
+            }
+            var roleRes = await userMgr.AddToRoleAsync(admin, "SuperAdmin");
+            if (!roleRes.Succeeded)
+            {
+                var errs = string.Join("; ", roleRes.Errors.Select(e => e.Description));
+                throw new InvalidOperationException($"Failed to assign SuperAdmin role: {errs}");
+            }
         }
     }
 
+    app.UseForwardedHeaders();
     app.UseSerilogRequestLogging();
     if (app.Environment.IsDevelopment()) app.UseCors("Dev");
+    app.UseRateLimiter();
+
+    // Defense-in-depth: all /api/* endpoints are internal (called only by pm_web) and
+    // must present a valid X-Internal-Key header before trusting any X-Actor* headers.
+    app.Use(async (ctx, next) =>
+    {
+        if (ctx.Request.Path.StartsWithSegments("/api"))
+        {
+            var presented = ctx.Request.Headers[InternalKeyAuthenticationHandler.HeaderName].FirstOrDefault();
+            if (!InternalKeyAuthenticationHandler.IsValidKey(presented, internalApiKey))
+            {
+                ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                await ctx.Response.WriteAsJsonAsync(new { error = "Unauthorized internal API call." });
+                return;
+            }
+        }
+        await next();
+    });
+
     app.UseAuthentication();
     app.UseAuthorization();
     app.MapControllers();

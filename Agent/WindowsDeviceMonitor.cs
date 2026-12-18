@@ -11,10 +11,11 @@ public sealed class WindowsDeviceMonitor : IDeviceMonitor
 {
     private readonly ILogger<WindowsDeviceMonitor> _log;
     private readonly CancellationTokenSource _cts = new();
-    private ConcurrentDictionary<string, DeviceInfo> _snap = new();
+    private ConcurrentDictionary<string, DeviceInfo> _snap = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _lock = new(1, 1);
     private ManagementEventWatcher? _wmi;
     private readonly ConcurrentDictionary<string, DateTime> _dedup = new();
+    private int _disposed;
 
     private const int DIGCF_PRESENT = 0x02, DIGCF_ALLCLASSES = 0x04;
     private const int SPDRP_DEVICEDESC = 0x00, SPDRP_FRIENDLYNAME = 0x0C, SPDRP_CLASS = 0x07;
@@ -24,8 +25,8 @@ public sealed class WindowsDeviceMonitor : IDeviceMonitor
 
     [DllImport("setupapi.dll", SetLastError = true)] static extern IntPtr SetupDiGetClassDevs(IntPtr g, string? e, IntPtr h, int f);
     [DllImport("setupapi.dll", SetLastError = true)] static extern bool SetupDiEnumDeviceInfo(IntPtr s, int i, ref SP_DEVINFO_DATA d);
-    [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Auto)] static extern bool SetupDiGetDeviceRegistryProperty(IntPtr s, ref SP_DEVINFO_DATA d, int p, out int t, System.Text.StringBuilder b, int sz, out int r);
-    [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Auto)] static extern bool SetupDiGetDeviceInstanceId(IntPtr s, ref SP_DEVINFO_DATA d, System.Text.StringBuilder b, int sz, out int r);
+    [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool SetupDiGetDeviceRegistryProperty(IntPtr s, ref SP_DEVINFO_DATA d, int p, out int t, System.Text.StringBuilder b, int szBytes, out int r);
+    [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool SetupDiGetDeviceInstanceId(IntPtr s, ref SP_DEVINFO_DATA d, System.Text.StringBuilder b, int szChars, out int r);
     [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr s);
     private static readonly IntPtr INVALID = new(-1);
 
@@ -54,15 +55,30 @@ public sealed class WindowsDeviceMonitor : IDeviceMonitor
 
     private async Task RefreshAsync()
     {
-        if (!await _lock.WaitAsync(5000)) return;
+        if (Volatile.Read(ref _disposed) != 0) return;
+        bool acquired = false;
         try
         {
+            acquired = await _lock.WaitAsync(5000, _cts.Token);
+            if (!acquired) return;
+
             var next = await SnapAsync();
-            foreach (var id in next.Keys.Except(_snap.Keys)) await FireAsync("Connected",    next[id]);
-            foreach (var id in _snap.Keys.Except(next.Keys)) await FireAsync("Disconnected", _snap[id]);
+            foreach (var id in next.Keys.Except(_snap.Keys, StringComparer.OrdinalIgnoreCase))
+                await FireAsync("Connected", next[id]);
+            foreach (var id in _snap.Keys.Except(next.Keys, StringComparer.OrdinalIgnoreCase))
+                await FireAsync("Disconnected", _snap[id]);
             _snap = next;
+            PruneDedup();
         }
-        finally { _lock.Release(); }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+        finally
+        {
+            if (acquired)
+            {
+                try { _lock.Release(); } catch (ObjectDisposedException) { }
+            }
+        }
     }
 
     private Task<ConcurrentDictionary<string, DeviceInfo>> SnapAsync() => Task.Run(() =>
@@ -79,9 +95,11 @@ public sealed class WindowsDeviceMonitor : IDeviceMonitor
                 {
                     var buf = new System.Text.StringBuilder(512);
                     if (!SetupDiGetDeviceInstanceId(h, ref d, buf, buf.Capacity, out _)) continue;
+                    var rawClass = Prop(h, ref d, SPDRP_CLASS) ?? "Other";
+                    if (Skip(rawClass)) continue;
                     var id   = buf.ToString();
                     var name = Prop(h, ref d, SPDRP_FRIENDLYNAME) ?? Prop(h, ref d, SPDRP_DEVICEDESC) ?? "Unknown";
-                    result[id] = new DeviceInfo(id, name, MapCat(Prop(h, ref d, SPDRP_CLASS) ?? "Other"), "OK");
+                    result[id] = new DeviceInfo(id, name, MapCat(rawClass), "OK");
                 }
                 catch { }
                 d.cbSize = Marshal.SizeOf<SP_DEVINFO_DATA>();
@@ -94,7 +112,10 @@ public sealed class WindowsDeviceMonitor : IDeviceMonitor
     private static string? Prop(IntPtr h, ref SP_DEVINFO_DATA d, int p)
     {
         var b = new System.Text.StringBuilder(512);
-        return SetupDiGetDeviceRegistryProperty(h, ref d, p, out _, b, b.Capacity, out _) && b.Length > 0 ? b.ToString().Trim() : null;
+        // SetupDiGetDeviceRegistryPropertyW expects buffer size in BYTES (UTF-16 = 2 bytes/char).
+        return SetupDiGetDeviceRegistryProperty(h, ref d, p, out _, b, b.Capacity * 2, out _) && b.Length > 0
+            ? b.ToString().Trim()
+            : null;
     }
 
     private void StartWmi()
@@ -131,6 +152,13 @@ public sealed class WindowsDeviceMonitor : IDeviceMonitor
         try { if (DeviceChanged != null) await DeviceChanged(action, dev); } catch (Exception ex) { _log.LogWarning(ex, "DeviceChanged error"); }
     }
 
+    private void PruneDedup()
+    {
+        var cutoff = DateTime.UtcNow.AddSeconds(-30);
+        foreach (var kv in _dedup)
+            if (kv.Value < cutoff) _dedup.TryRemove(kv.Key, out _);
+    }
+
     private static string MapCat(string r) => r.ToLowerInvariant() switch
     {
         "keyboard" => "Keyboard", "mouse" => "Mouse", "hid" => "HID Device", "usb" => "USB Device",
@@ -142,6 +170,19 @@ public sealed class WindowsDeviceMonitor : IDeviceMonitor
     private static bool Skip(string c) => new[] { "Computer", "Processor", "System", "Volume" }
         .Any(s => s.Equals(c, StringComparison.OrdinalIgnoreCase));
 
-    public void Stop() => _cts.Cancel();
-    public void Dispose() { Stop(); _wmi?.Stop(); _wmi?.Dispose(); _cts.Dispose(); _lock.Dispose(); }
+    public void Stop()
+    {
+        try { if (Volatile.Read(ref _disposed) == 0) _cts.Cancel(); } catch { }
+        try { _wmi?.Stop(); } catch { }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { _cts.Cancel(); } catch { }
+        try { _wmi?.Stop(); } catch { }
+        try { _wmi?.Dispose(); } catch { }
+        try { _cts.Dispose(); } catch { }
+        try { _lock.Dispose(); } catch { }
+    }
 }

@@ -1,6 +1,7 @@
 @page "/analytics"
 @attribute [Authorize]
 @implements IAsyncDisposable
+@using System.Net
 @using System.Security.Claims
 @inject ServerApiClient Api
 @inject RealtimeService Realtime
@@ -82,6 +83,7 @@ else
 @code {
     private List<DeviceChangedPayload> _events = [];
     private bool _loading = true;
+    private bool _disposed;
     private TimeSpan _tzOffset = TimeSpan.Zero;
     private bool _tzFetched;
 
@@ -116,9 +118,13 @@ else
 
     private void OnLive(DeviceChangedPayload p)
     {
-        _events.Insert(0, p);
-        if (_events.Count > 1000) _events.RemoveAt(1000);
-        InvokeAsync(StateHasChanged);
+        _ = InvokeAsync(() =>
+        {
+            if (_disposed) return;
+            _events.Insert(0, p);
+            if (_events.Count > 1000) _events.RemoveAt(1000);
+            StateHasChanged();
+        });
     }
 
     // ── Time bars: events bucketed by hour for the last 24h ──────────────
@@ -175,14 +181,22 @@ else
         int ci = 0;
         foreach (var g in groups)
         {
-            var frac = g.Count / (double)total;
-            var sweep = frac * 360;
-            var (x1, y1) = PointOnCircle(cx, cy, r, angle);
-            var (x2, y2) = PointOnCircle(cx, cy, r, angle + sweep);
-            var large = sweep > 180 ? 1 : 0;
+            var catHtml = WebUtility.HtmlEncode(g.Cat);
             var color = Palette[ci % Palette.Length];
-            sb.Append($"<path d=\"M {x1:F2} {y1:F2} A {r} {r} 0 {large} 1 {x2:F2} {y2:F2}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{stroke}\"><title>{g.Cat}: {g.Count}</title></path>");
-            angle += sweep;
+            if (groups.Count == 1)
+            {
+                sb.Append($"<circle cx=\"{cx}\" cy=\"{cy}\" r=\"{r}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{stroke}\"><title>{catHtml}: {g.Count}</title></circle>");
+            }
+            else
+            {
+                var frac = g.Count / (double)total;
+                var sweep = Math.Min(frac * 360, 359.99);
+                var (x1, y1) = PointOnCircle(cx, cy, r, angle);
+                var (x2, y2) = PointOnCircle(cx, cy, r, angle + sweep);
+                var large = sweep > 180 ? 1 : 0;
+                sb.Append($"<path d=\"M {x1:F2} {y1:F2} A {r} {r} 0 {large} 1 {x2:F2} {y2:F2}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{stroke}\"><title>{catHtml}: {g.Count}</title></path>");
+                angle += sweep;
+            }
             ci++;
         }
         sb.Append($"<text x=\"{cx}\" y=\"{cy - 2}\" text-anchor=\"middle\" font-size=\"22\" font-weight=\"700\" fill=\"var(--text)\">{total}</text>");
@@ -191,9 +205,10 @@ else
         ci = 0;
         foreach (var g in groups)
         {
+            var catHtml = WebUtility.HtmlEncode(g.Cat);
             var color = Palette[ci % Palette.Length];
             var pct = 100.0 * g.Count / total;
-            sb.Append($"<div class=\"pm-legend-item\"><span class=\"pm-legend-dot\" style=\"background:{color}\"></span>{g.Cat} <span class=\"pm-legend-val\">{g.Count} ({pct:F0}%)</span></div>");
+            sb.Append($"<div class=\"pm-legend-item\"><span class=\"pm-legend-dot\" style=\"background:{color}\"></span>{catHtml} <span class=\"pm-legend-val\">{g.Count} ({pct:F0}%)</span></div>");
             ci++;
         }
         sb.Append("</div></div>");
@@ -212,8 +227,9 @@ else
         var sb = new System.Text.StringBuilder("<div class=\"pm-hbars\">");
         foreach (var g in groups)
         {
+            var machineHtml = WebUtility.HtmlEncode(g.Machine);
             var pct = 100.0 * g.Count / max;
-            sb.Append($"<div class=\"pm-hbar-row\"><span class=\"pm-hbar-label\" title=\"{g.Machine}\">{g.Machine}</span>");
+            sb.Append($"<div class=\"pm-hbar-row\"><span class=\"pm-hbar-label\" title=\"{machineHtml}\">{machineHtml}</span>");
             sb.Append($"<span class=\"pm-hbar-track\"><span class=\"pm-hbar-fill\" style=\"width:{pct:F1}%\"></span></span>");
             sb.Append($"<span class=\"pm-hbar-val\">{g.Count}</span></div>");
         }
@@ -227,5 +243,10 @@ else
         return (cx + r * Math.Cos(rad), cy + r * Math.Sin(rad));
     }
 
-    public async ValueTask DisposeAsync() { Realtime.OnDeviceChanged -= OnLive; await Task.CompletedTask; }
+    public ValueTask DisposeAsync()
+    {
+        _disposed = true;
+        Realtime.OnDeviceChanged -= OnLive;
+        return ValueTask.CompletedTask;
+    }
 }

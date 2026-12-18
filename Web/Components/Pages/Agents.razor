@@ -1,5 +1,6 @@
 @page "/agents"
 @attribute [Authorize]
+@implements IDisposable
 @using System.Security.Claims
 @inject ServerApiClient Api
 @inject AuthenticationStateProvider AuthState
@@ -44,11 +45,14 @@ else
                             <span class="pm-tree-caret" @onclick="() => ToggleSub(subKey)" style="cursor:pointer">@(subCollapsed ? "▶" : "▼")</span>
                             <span class="pm-tree-sub-name" @onclick="() => ToggleSub(subKey)" style="cursor:pointer;flex:1">@(sub.Key == "Ungrouped" ? "📂 Ungrouped" : $"🗂️ {sub.Key}")</span>
                             <span class="pm-tree-count">@sub.Count()</span>
-                            <button class="pm-btn pm-btn-secondary pm-btn-sm pm-tree-moveall"
-                                    @onclick="() => OpenMoveGroup(sub.First().InstitutionId, instKey, sub.Key, sub.Count())"
-                                    title="Move all @sub.Count() device(s) in this group">
-                                ⇄ Move all
-                            </button>
+                            @if (_canCommand)
+                            {
+                                <button class="pm-btn pm-btn-secondary pm-btn-sm pm-tree-moveall"
+                                        @onclick="() => OpenMoveGroup(sub.First().InstitutionId, instKey, sub.Key, sub.Count())"
+                                        title="Move all @sub.Count() device(s) in this group">
+                                    ⇄ Move all
+                                </button>
+                            }
                         </div>
 
                         @if (!subCollapsed)
@@ -86,19 +90,29 @@ else
                                                 <td data-label="Status"><span class="pm-badge pm-badge-@a.Status.ToLower()">@a.Status</span></td>
                                                 <td data-label="Last Heartbeat">@(a.LastHeartbeat.HasValue ? Fmt(a.LastHeartbeat.Value) : "Never")</td>
                                                 <td data-label="Group">
-                                                    <button class="pm-btn pm-btn-secondary pm-btn-sm" @onclick="() => OpenSubgroup(a)" title="Assign subgroup">
-                                                        @(string.IsNullOrWhiteSpace(a.Subgroup) ? "＋ Group" : a.Subgroup)
-                                                    </button>
+                                                    @if (_canCommand)
+                                                    {
+                                                        <button class="pm-btn pm-btn-secondary pm-btn-sm" @onclick="() => OpenSubgroup(a)" title="Assign subgroup">
+                                                            @(string.IsNullOrWhiteSpace(a.Subgroup) ? "＋ Group" : a.Subgroup)
+                                                        </button>
+                                                    }
+                                                    else
+                                                    {
+                                                        <span>@(string.IsNullOrWhiteSpace(a.Subgroup) ? "Ungrouped" : a.Subgroup)</span>
+                                                    }
                                                 </td>
                                                 <td class="pm-actions">
-                                                    @if (a.Status == "Pending")
+                                                    @if (a.Status == "Pending" && _canCommand)
                                                     {
                                                         <button class="pm-btn pm-btn-success pm-btn-sm" @onclick="() => ApproveAsync(a.Id)">✓ Approve</button>
                                                         <button class="pm-btn pm-btn-danger pm-btn-sm" @onclick="() => RejectAsync(a.Id)">✗ Reject</button>
                                                     }
                                                     @if (a.Status == "Approved")
                                                     {
-                                                        <button class="pm-btn pm-btn-secondary pm-btn-sm" @onclick="() => ApproveAsync(a.Id)">↻ Re-issue</button>
+                                                        @if (_canCommand)
+                                                        {
+                                                            <button class="pm-btn pm-btn-secondary pm-btn-sm" @onclick="() => ApproveAsync(a.Id)">↻ Re-issue</button>
+                                                        }
                                                         <button class="pm-btn pm-btn-secondary pm-btn-sm" @onclick="() => OpenFiles(a)" title="Shared files">📁 Files</button>
                                                         @if (_canCommand)
                                                         {
@@ -108,7 +122,7 @@ else
                                                             <button class="pm-btn pm-btn-secondary pm-btn-sm" @onclick="@(() => OpenCommand(a, "CancelShutdown"))" title="Cancel">🛑 Cancel</button>
                                                         }
                                                     }
-                                                    @if (a.Status != "Approved")
+                                                    @if (a.Status != "Approved" && _canCommand)
                                                     { <button class="pm-btn pm-btn-danger pm-btn-sm" @onclick="() => DeleteAsync(a.Id)">🗑 Delete</button> }
                                                 </td>
                                             </tr>
@@ -285,12 +299,15 @@ else
                                     <td data-label="Size">@FormatSize(f.SizeBytes)</td>
                                     <td data-label="Modified">@Fmt(f.ModifiedAt)</td>
                                     <td class="pm-actions">
-                                        <button class="pm-btn pm-btn-secondary pm-btn-sm" @onclick="() => DownloadFileAsync(f.Name)" disabled="@_filesDownloading">
-                                            ⬇ Download
-                                        </button>
-                                        <button class="pm-btn pm-btn-danger pm-btn-sm" @onclick="() => DeleteFileAsync(f.Name)" disabled="@_filesDeleting">
-                                            🗑 Delete
-                                        </button>
+                                        @if (_canCommand)
+                                        {
+                                            <button class="pm-btn pm-btn-secondary pm-btn-sm" @onclick="() => DownloadFileAsync(f.Name)" disabled="@_filesDownloading">
+                                                ⬇ Download
+                                            </button>
+                                            <button class="pm-btn pm-btn-danger pm-btn-sm" @onclick="() => DeleteFileAsync(f.Name)" disabled="@_filesDeleting">
+                                                🗑 Delete
+                                            </button>
+                                        }
                                     </td>
                                 </tr>
                             }
@@ -423,7 +440,11 @@ else
         var role = auth.User.FindFirst(ClaimTypes.Role)?.Value ?? "Viewer";
         _canCommand = role is "SuperAdmin" or "InstitutionAdmin";
         await LoadAsync();
-        _knownSubgroups = await Api.GetSubgroupsAsync() ?? [];
+        if (_canCommand)
+        {
+            try { _knownSubgroups = await Api.GetSubgroupsAsync() ?? []; }
+            catch { _knownSubgroups = []; }
+        }
     }
 
     private async Task LoadAsync() { _loading = true; _agents = await Api.GetAgentsAsync() ?? []; _loading = false; }
@@ -452,14 +473,16 @@ else
 
     private void CloseCommand()
     {
+        if (_cmdSending) return;
         _cmdAgent = null; _cmdResult = null;
     }
 
     private async Task ConfirmCommand()
     {
-        if (_cmdAgent == null) return;
+        var agent = _cmdAgent;
+        if (agent == null) return;
         _cmdSending = true;
-        var (ok, msg) = await Api.SendCommandAsync(_cmdAgent.Id, _cmdType, _cmdDelay);
+        var (ok, msg) = await Api.SendCommandAsync(agent.Id, _cmdType, _cmdDelay);
         _cmdSending = false;
         _cmdResultOk = ok;
         var label = FriendlyLabel(_cmdType);
@@ -467,7 +490,7 @@ else
             ? (msg ?? $"{label} command sent successfully.")
             : (msg ?? "Command failed.");
 
-        if (ok) Toast($"{label} sent to {_cmdAgent.MachineName}.", false);
+        if (ok) Toast($"{label} sent to {agent.MachineName}.", false);
         else    Toast($"{label} failed: {_cmdResult}", true);
     }
 
@@ -485,10 +508,35 @@ else
         _ => type
     };
 
+    private bool _disposed;
+    private CancellationTokenSource? _toastCts;
+
     private void Toast(string msg, bool err)
     {
         _message = msg; _msgError = err;
-        _ = Task.Delay(4000).ContinueWith(_ => { _message = null; InvokeAsync(StateHasChanged); });
+        _toastCts?.Cancel();
+        _toastCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _toastCts = cts;
+        _ = ClearToastAsync(cts.Token);
+    }
+
+    private async Task ClearToastAsync(CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(4000, ct);
+            await InvokeAsync(() => { if (_disposed) return; _message = null; StateHasChanged(); });
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        try { _toastCts?.Cancel(); } catch { }
+        try { _toastCts?.Dispose(); } catch { }
     }
 
     // ── Files modal ──────────────────────────────────────────────────────
@@ -510,6 +558,7 @@ else
 
     private void CloseFiles()
     {
+        if (_filesUploading || _filesDownloading || _filesDeleting) return;
         _filesAgent = null; _filesList = []; _filesMessage = null;
     }
 
@@ -525,7 +574,8 @@ else
 
     private async Task OnFileSelected(InputFileChangeEventArgs e)
     {
-        if (_filesAgent == null) return;
+        var agent = _filesAgent;
+        if (agent == null) return;
         var file = e.File;
         if (file == null) return;
 
@@ -544,10 +594,10 @@ else
             using var ms = new MemoryStream();
             await stream.CopyToAsync(ms);
 
-            var (ok, msg) = await Api.PushFileAsync(_filesAgent.Id, file.Name, ms.ToArray());
+            var (ok, msg) = await Api.PushFileAsync(agent.Id, file.Name, ms.ToArray());
             _filesMessageOk = ok;
             _filesMessage = msg ?? (ok ? "File uploaded." : "Upload failed.");
-            if (ok) await LoadFilesAsync(_filesAgent);
+            if (ok && _filesAgent?.Id == agent.Id) await LoadFilesAsync(agent);
         }
         catch (Exception ex)
         {
@@ -559,9 +609,10 @@ else
 
     private async Task DownloadFileAsync(string fileName)
     {
-        if (_filesAgent == null) return;
+        var agent = _filesAgent;
+        if (agent == null) return;
         _filesDownloading = true;
-        var (bytes, err) = await Api.PullFileAsync(_filesAgent.Id, fileName);
+        var (bytes, err) = await Api.PullFileAsync(agent.Id, fileName);
         _filesDownloading = false;
 
         if (bytes == null)
@@ -578,16 +629,17 @@ else
 
     private async Task DeleteFileAsync(string fileName)
     {
-        if (_filesAgent == null) return;
-        if (!await JS.InvokeAsync<bool>("confirm", $"Delete \"{fileName}\" from {_filesAgent.MachineName}? This cannot be undone."))
+        var agent = _filesAgent;
+        if (agent == null) return;
+        if (!await JS.InvokeAsync<bool>("confirm", $"Delete \"{fileName}\" from {agent.MachineName}? This cannot be undone."))
             return;
 
         _filesDeleting = true;
-        var (ok, err) = await Api.DeleteSharedFileAsync(_filesAgent.Id, fileName);
+        var (ok, err) = await Api.DeleteSharedFileAsync(agent.Id, fileName);
         _filesDeleting = false;
         _filesMessageOk = ok;
         _filesMessage = ok ? $"Deleted {fileName}." : (err ?? "Delete failed.");
-        if (ok) await LoadFilesAsync(_filesAgent);
+        if (ok && _filesAgent?.Id == agent.Id) await LoadFilesAsync(agent);
     }
 
     private static string FormatSize(long bytes) => bytes switch

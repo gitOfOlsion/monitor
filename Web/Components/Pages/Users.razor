@@ -1,5 +1,6 @@
 @page "/users"
 @attribute [Authorize(Roles = "SuperAdmin,InstitutionAdmin")]
+@implements IDisposable
 @inject ServerApiClient Api
 @inject AuthenticationStateProvider AuthState
 @inject TimeZoneService TZ
@@ -217,9 +218,34 @@ else
         if (ok) await LoadAsync();
     }
 
+    private bool _disposed;
+    private CancellationTokenSource? _toastCts;
+
     private void Toast(string msg, bool err)
     {
         _message = msg; _msgError = err;
-        _ = Task.Delay(4000).ContinueWith(_ => { _message = null; InvokeAsync(StateHasChanged); });
+        _toastCts?.Cancel();
+        _toastCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _toastCts = cts;
+        _ = ClearToastAsync(cts.Token);
+    }
+
+    private async Task ClearToastAsync(CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(4000, ct);
+            await InvokeAsync(() => { if (_disposed) return; _message = null; StateHasChanged(); });
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        try { _toastCts?.Cancel(); } catch { }
+        try { _toastCts?.Dispose(); } catch { }
     }
 }

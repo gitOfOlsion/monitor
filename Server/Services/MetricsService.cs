@@ -74,4 +74,6 @@ public sealed class MetricsService
                     w.Cpu.ToList(), w.Ram.ToList(), w.Disk.ToList(), w.Net.ToList());
         }
     }
+
+    public void Remove(Guid agentId) => _windows.TryRemove(agentId, out _);
 }

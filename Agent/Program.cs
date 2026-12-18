@@ -53,9 +53,13 @@ try
 #else
             // Framework-dependent build (no RID) — detect at runtime
             svc.AddSingleton<IDeviceMonitor>(sp =>
-                OperatingSystem.IsWindows()
-                    ? (IDeviceMonitor)new WindowsDeviceMonitor(sp.GetRequiredService<ILogger<WindowsDeviceMonitor>>())
-                    : new LinuxDeviceMonitor(sp.GetRequiredService<ILogger<LinuxDeviceMonitor>>()));
+            {
+                if (OperatingSystem.IsWindows())
+                    return new WindowsDeviceMonitor(sp.GetRequiredService<ILogger<WindowsDeviceMonitor>>());
+                if (OperatingSystem.IsLinux())
+                    return new LinuxDeviceMonitor(sp.GetRequiredService<ILogger<LinuxDeviceMonitor>>());
+                throw new PlatformNotSupportedException("PeripheralMonitor Agent is only supported on Windows and Linux.");
+            });
 #endif
             svc.AddHostedService<AgentWorker>();
         })

@@ -33,7 +33,7 @@ for a in "$@"; do
 done
 if [ "$NEEDS_ROOT" = true ] && [ "$(id -u)" -ne 0 ]; then
     if command -v sudo >/dev/null 2>&1; then
-        exec sudo sh "$SELF" "$@"
+        exec sudo sh -- "$SELF" "$@"
     fi
     echo "Run as root: sudo sh $SELF" >&2
     exit 1
@@ -48,7 +48,7 @@ if [ -z "$LINE" ]; then
     echo "The installer is damaged (payload not found). Download it again." >&2
     exit 1
 fi
-if ! tail -n +"$LINE" "$SELF" | tar -xzf - -C "$TMP"; then
+if ! tail -n +"$LINE" -- "$SELF" | tar -xzf - -C "$TMP"; then
     echo "The installer is damaged (could not unpack). Download it again." >&2
     exit 1
 fi

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading.Channels;
 using Microsoft.AspNetCore.SignalR;
 using PeripheralMonitor.Server.Hubs;
 
@@ -10,17 +11,9 @@ namespace PeripheralMonitor.Server.Services;
 /// Bridges Guacamole (on this VPS) to an agent's local RDP/VNC port via SignalR tunnel.
 ///
 /// CRITICAL ORDERING: guacd must NOT connect to the tunnel port until the agent has
-/// connected to its local RDP port and is actively relaying — otherwise guacd reads
-/// an empty stream and immediately reports "wrong security type" (it never saw an
-/// RDP handshake response because the agent wasn't ready yet).
-///
-/// Flow:
-///   1. Server opens a local TCP listener
-///   2. Sends "StartTunnel" to agent
-///   3. Agent connects to its own localhost:3389, then sends "TunnelReady" back to server
-///   4. ONLY THEN does StartTunnelAsync return the local port to the controller
-///   5. Controller builds the Guacamole token pointing at that port
-///   6. Guacamole/guacd connects and finds a live RDP handshake waiting to respond
+/// connected to its local RDP/VNC port and is actively relaying. Early agent bytes
+/// (such as VNC's RFB server banner) are buffered in a bounded channel until guacd
+/// connects and then written sequentially to the TCP stream.
 /// </summary>
 public class TunnelManager
 {
@@ -35,11 +28,6 @@ public class TunnelManager
         _hub = hub; _connections = connections; _log = log;
     }
 
-    /// <summary>
-    /// Starts a tunnel and WAITS for the agent to signal it is ready before returning.
-    /// This ensures guacd always finds a live RDP stream on the port, not an empty one.
-    /// Returns the local port Guacamole should connect to, or null on timeout/offline.
-    /// </summary>
     public async Task<int?> StartTunnelAsync(Guid agentId, int targetPort, TimeSpan idleTimeout)
     {
         var connId = _connections.GetConnectionId(agentId);
@@ -51,72 +39,89 @@ public class TunnelManager
         listener.Start();
         var localPort = ((IPEndPoint)listener.LocalEndpoint).Port;
 
-        // Completed by OnAgentReady() when agent signals its local RDP connection is live.
         var readyTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var session = new TunnelSession(agentId, listener, idleTimeout, readyTcs);
+        var sessionId = Guid.NewGuid().ToString("N");
+        var session = new TunnelSession(agentId, sessionId, listener, idleTimeout, readyTcs);
         _sessions[agentId] = session;
 
-        var sessionId = Guid.NewGuid().ToString("N");
-        session.SessionId = sessionId;
-
-        // Start the accept loop BEFORE telling the agent to connect —
-        // this ensures AcceptTcpClientAsync is already waiting by the time
-        // guacd tries to connect to the port. TcpListener.Start() already
-        // queues incoming connections in its backlog, so the timing is safe.
         _ = AcceptLoopAsync(session);
 
-        await _hub.Clients.Client(connId).SendAsync("StartTunnel", sessionId, targetPort);
+        try
+        {
+            await _hub.Clients.Client(connId).SendAsync("StartTunnel", sessionId, targetPort);
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "Failed sending StartTunnel to agent {Agent}", agentId);
+            await StopSessionAsync(session);
+            return null;
+        }
 
-        // Wait up to 15 seconds for the agent to connect to its local RDP port and signal ready.
+        // Wait up to 15 seconds for the agent to connect to its local port and signal ready.
         var completed = await Task.WhenAny(readyTcs.Task, Task.Delay(TimeSpan.FromSeconds(15)));
         if (completed != readyTcs.Task || !readyTcs.Task.Result)
         {
             _log.LogWarning("Tunnel ready-timeout for agent {Agent} — agent did not connect to local port {Port} within 15s", agentId, targetPort);
-            await StopTunnelAsync(agentId);
+            await StopSessionAsync(session);
             return null;
         }
 
-        _log.LogInformation("Tunnel started for agent {Agent} -> local port {Port} -> target {TargetPort}", agentId, localPort, targetPort);
+        _log.LogInformation("Tunnel started for agent {Agent} session {Session} -> local port {Port} -> target {TargetPort}",
+            agentId, sessionId, localPort, targetPort);
         return localPort;
     }
 
-    /// <summary>Called by the hub when the agent signals its local RDP connection is live and ready to relay.</summary>
-    public void OnAgentReady(Guid agentId)
+    /// <summary>Called by the hub when the agent signals its local RDP/VNC connection is live.</summary>
+    public void OnAgentReady(Guid agentId, string sessionId)
     {
-        if (_sessions.TryGetValue(agentId, out var session))
+        if (_sessions.TryGetValue(agentId, out var session) && session.SessionId == sessionId)
         {
-            _log.LogInformation("Tunnel agent-ready for {Agent} — local RDP connected, returning port to Guacamole", agentId);
+            _log.LogInformation("Tunnel agent-ready for {Agent} session {Session}", agentId, sessionId);
             session.ReadyTcs.TrySetResult(true);
         }
     }
 
     public Task StopTunnelAsync(Guid agentId)
     {
-        if (_sessions.TryRemove(agentId, out var session))
+        if (_sessions.TryGetValue(agentId, out var session))
+            return StopSessionAsync(session);
+        return Task.CompletedTask;
+    }
+
+    private Task StopSessionAsync(TunnelSession session)
+    {
+        // Only remove from dictionary if this exact session is still the active one.
+        if (_sessions.TryRemove(new KeyValuePair<Guid, TunnelSession>(session.AgentId, session)))
         {
             session.Dispose();
-            var connId = _connections.GetConnectionId(agentId);
+            var connId = _connections.GetConnectionId(session.AgentId);
             if (connId != null)
                 _ = _hub.Clients.Client(connId).SendAsync("StopTunnel", session.SessionId);
-            _log.LogInformation("Tunnel stopped for agent {Agent}", agentId);
+            _log.LogInformation("Tunnel stopped for agent {Agent} session {Session}", session.AgentId, session.SessionId);
+        }
+        else
+        {
+            session.Dispose();
         }
         return Task.CompletedTask;
     }
 
-    /// <summary>Called by the hub when the agent sends tunnel data (RDP server -> Guacamole direction).</summary>
-    public async Task OnAgentDataAsync(Guid agentId, byte[] data)
+    /// <summary>Called by the hub when the agent sends tunnel data (RDP/VNC server -> Guacamole).</summary>
+    public async Task OnAgentDataAsync(Guid agentId, string sessionId, byte[] data)
     {
-        if (_sessions.TryGetValue(agentId, out var session) && session.ClientStream != null)
+        if (!_sessions.TryGetValue(agentId, out var session) || session.SessionId != sessionId)
+            return;
+
+        try
         {
-            try
-            {
-                await session.ClientStream.WriteAsync(data);
-                session.Touch();
-            }
-            catch
-            {
-                await StopTunnelAsync(agentId);
-            }
+            session.Touch();
+            await session.ToGuacChannel.Writer.WriteAsync(data, session.Cts.Token);
+        }
+        catch (OperationCanceledException) { }
+        catch (ChannelClosedException) { }
+        catch
+        {
+            await StopSessionAsync(session);
         }
     }
 
@@ -125,31 +130,71 @@ public class TunnelManager
         try
         {
             using var client = await session.Listener.AcceptTcpClientAsync(session.Cts.Token);
-            session.ClientStream = client.GetStream();
+            using var stream = client.GetStream();
+
+            // Writer task drains buffered/incoming agent chunks sequentially into guacd.
+            var writeTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await foreach (var chunk in session.ToGuacChannel.Reader.ReadAllAsync(session.Cts.Token))
+                    {
+                        await stream.WriteAsync(chunk, session.Cts.Token);
+                        session.Touch();
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    _log.LogDebug(ex, "Tunnel writer ended for agent {Agent}", session.AgentId);
+                    session.Cancel();
+                }
+            });
 
             var buffer = new byte[16 * 1024];
 
             while (!session.Cts.IsCancellationRequested)
             {
-                var read = await session.ClientStream.ReadAsync(buffer, session.Cts.Token);
+                var read = await stream.ReadAsync(buffer, session.Cts.Token);
                 if (read == 0) break; // Guacamole closed the connection
 
                 session.Touch();
+                var chunk = buffer[..read];
 
-                // Re-resolve the connection ID on every iteration — the agent may have
-                // briefly disconnected and reconnected with a new SignalR connectionId.
-                var connId = _connections.GetConnectionId(session.AgentId);
-                if (connId != null)
+                // Send to agent, retrying the SAME chunk if the agent briefly reconnects.
+                var sent = false;
+                var waitedMs = 0;
+                while (!sent && !session.Cts.IsCancellationRequested)
                 {
-                    var chunk = buffer[..read];
-                    await _hub.Clients.Client(connId).SendAsync("TunnelData", session.SessionId, chunk);
-                }
-                else
-                {
-                    // Agent temporarily offline — wait briefly for reconnect before giving up
+                    var connId = _connections.GetConnectionId(session.AgentId);
+                    if (connId != null)
+                    {
+                        try
+                        {
+                            await _hub.Clients.Client(connId).SendAsync("TunnelData", session.SessionId, chunk, session.Cts.Token);
+                            sent = true;
+                            continue;
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            _log.LogDebug(ex, "TunnelData send failed for agent {Agent}, waiting for reconnect", session.AgentId);
+                        }
+                    }
+
+                    if (waitedMs >= 20_000)
+                    {
+                        _log.LogWarning("Agent {Agent} unavailable for 20s during tunnel relay — closing tunnel", session.AgentId);
+                        break;
+                    }
                     await Task.Delay(500, session.Cts.Token);
+                    waitedMs += 500;
                 }
+
+                if (!sent) break;
             }
+
+            session.Cancel();
+            await writeTask;
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -158,42 +203,54 @@ public class TunnelManager
         }
         finally
         {
-            await StopTunnelAsync(session.AgentId);
+            await StopSessionAsync(session);
         }
     }
 
-    private class TunnelSession : IDisposable
+    private sealed class TunnelSession : IDisposable
     {
         public Guid AgentId { get; }
+        public string SessionId { get; }
         public TcpListener Listener { get; }
-        public NetworkStream? ClientStream { get; set; }
-        public string SessionId { get; set; } = "";
         public TaskCompletionSource<bool> ReadyTcs { get; }
         public CancellationTokenSource Cts { get; } = new();
+        public Channel<byte[]> ToGuacChannel { get; } = Channel.CreateBounded<byte[]>(
+            new BoundedChannelOptions(512) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
+
         private DateTime _lastActivity = DateTime.UtcNow;
         private readonly Timer _idleTimer;
+        private int _disposed;
 
-        public TunnelSession(Guid agentId, TcpListener listener, TimeSpan idleTimeout, TaskCompletionSource<bool> readyTcs)
+        public TunnelSession(Guid agentId, string sessionId, TcpListener listener, TimeSpan idleTimeout, TaskCompletionSource<bool> readyTcs)
         {
             AgentId = agentId;
+            SessionId = sessionId;
             Listener = listener;
             ReadyTcs = readyTcs;
             _idleTimer = new Timer(_ =>
             {
                 if (DateTime.UtcNow - _lastActivity > idleTimeout)
-                    Cts.Cancel();
+                    Cancel();
             }, null, idleTimeout, idleTimeout);
         }
 
         public void Touch() => _lastActivity = DateTime.UtcNow;
 
+        public void Cancel()
+        {
+            try { if (Volatile.Read(ref _disposed) == 0) Cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             ReadyTcs.TrySetResult(false);
-            Cts.Cancel();
-            _idleTimer.Dispose();
-            ClientStream?.Dispose();
+            ToGuacChannel.Writer.TryComplete();
+            try { _idleTimer.Dispose(); } catch { }
+            try { Cts.Cancel(); } catch { }
             try { Listener.Stop(); } catch { }
+            try { Cts.Dispose(); } catch { }
         }
     }
 }

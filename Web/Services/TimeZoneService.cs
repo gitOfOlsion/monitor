@@ -25,7 +25,7 @@ public class TimeZoneService
         }
         catch
         {
-            _offset = TimeSpan.Zero; // fallback to UTC if JS not yet available
+            return TimeSpan.Zero; // transient failure (e.g. prerender) — do not cache permanently
         }
         return _offset.Value;
     }

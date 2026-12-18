@@ -1,15 +1,11 @@
-FROM guacamole/guacd:latest
+FROM guacamole/guacd:1.5.5
 
-# guacd runs as "daemon" whose home is /sbin (not writable).
-# FreeRDP needs a writable home directory to store TLS certificates and
-# NLA credential caches - without it, security negotiation can fail.
-# Create a proper writable home and point the daemon user to it.
+# Ensure guacd has a writable home directory for FreeRDP TLS certs and NLA caches,
+# and install Kerberos libraries needed by FreeRDP GSSAPI/NLA authentication.
 USER root
 RUN mkdir -p /home/guacd && \
     chown daemon:daemon /home/guacd && \
-    sed -i 's|daemon:x:2:2:daemon:/sbin:/sbin/nologin|daemon:x:2:2:daemon:/home/guacd:/sbin/nologin|' /etc/passwd
-
-# Install Kerberos libs for GSSAPI/NTLM NLA support
-RUN apk add --no-cache krb5-libs 2>/dev/null || true
+    sed -i 's|daemon:x:2:2:daemon:/sbin:/sbin/nologin|daemon:x:2:2:daemon:/home/guacd:/sbin/nologin|' /etc/passwd && \
+    apk add --no-cache krb5-libs
 
 USER daemon

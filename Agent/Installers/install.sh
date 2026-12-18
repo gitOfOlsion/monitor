@@ -64,7 +64,8 @@ echo "════════════════════════�
 if [[ "$DRY_RUN" == true ]]; then
     step "Dry run — nothing will be changed"
     if [[ -f "$SCRIPT_DIR/appsettings.local.json" ]]; then
-        ok "Server: $(grep -o '"SignalRUrl"[^,}]*' "$SCRIPT_DIR/appsettings.local.json" | cut -d'"' -f4)"
+        SERVER_URL="$(grep -o '"SignalRUrl"[^,}]*' "$SCRIPT_DIR/appsettings.local.json" | cut -d'"' -f4 || true)"
+        ok "Server: ${SERVER_URL:-(not set)}"
     else
         warn "No appsettings.local.json next to this script — an existing install keeps its config"
     fi
@@ -97,10 +98,11 @@ if [[ "$UNINSTALL" == true ]]; then
     ok "Services stopped and removed"
 
     rm -f /etc/udev/rules.d/99-peripheral-monitor.rules
+    rm -f /usr/local/libexec/pm-udev-helper
     udevadm control --reload-rules 2>/dev/null || true
     rm -f /etc/tmpfiles.d/peripheral-monitor.conf /etc/sudoers.d/peripheral-monitor
     rm -rf "$UDEV_PIPE_DIR"
-    ok "udev rule, tmpfiles entry and sudoers rule removed"
+    ok "udev rule, helper, tmpfiles entry and sudoers rule removed"
 
     rm -rf "$INSTALL_DIR"
     ok "$INSTALL_DIR removed"
@@ -110,8 +112,8 @@ if [[ "$UNINSTALL" == true ]]; then
     fi
 
     if [[ "$PURGE" == true ]]; then
-        rm -rf "$STATE_DIR"
-        ok "Event history deleted ($STATE_DIR)"
+        rm -rf "$STATE_DIR" /var/lib/peripheral-monitor
+        ok "Event history and shared folder deleted ($STATE_DIR)"
     else
         echo "    Event history kept in $STATE_DIR (re-run with --purge to delete it)"
     fi
@@ -198,15 +200,15 @@ step "Installing agent to $INSTALL_DIR..."
 mkdir -p "$INSTALL_DIR"/{logs,data}
 
 # Copy agent files (everything in same directory as this script, except installers).
-# -mindepth 1: without it find also lists $SCRIPT_DIR itself, which copied the whole
-# folder into a subfolder of $INSTALL_DIR.
-find "$SCRIPT_DIR" -mindepth 1 -maxdepth 1 \
+while IFS= read -r -d '' item; do
+    cp -r "$item" "$INSTALL_DIR/"
+done < <(find "$SCRIPT_DIR" -mindepth 1 -maxdepth 1 \
     ! -name "install.ps1" \
     ! -name "install.sh" \
     ! -name "uninstall.sh" \
     ! -name "*.service" \
     ! -name "*.rules" \
-    -exec cp -r {} "$INSTALL_DIR/" \;
+    -print0)
 
 # Make the main binary executable
 chmod +x "$INSTALL_DIR/PeripheralMonitor.Agent" 2>/dev/null || true
@@ -238,28 +240,58 @@ ok "Owner: $SERVICE_USER, mode: 750"
 
 step "Installing udev rules..."
 
+# Directory is owned by root:$SERVICE_USER (0750) so pm-agent can read the FIFO
+# but cannot replace it with a symlink (prevents pm-agent -> root symlink escalation).
 mkdir -p "$UDEV_PIPE_DIR"
-chown "$SERVICE_USER:$SERVICE_USER" "$UDEV_PIPE_DIR"
+chown "root:$SERVICE_USER" "$UDEV_PIPE_DIR"
+chmod 0750 "$UDEV_PIPE_DIR"
+if [[ ! -p "$UDEV_PIPE_DIR/udev-events" ]]; then
+    rm -f "$UDEV_PIPE_DIR/udev-events"
+    mkfifo -m 0640 "$UDEV_PIPE_DIR/udev-events"
+    chown "root:$SERVICE_USER" "$UDEV_PIPE_DIR/udev-events"
+fi
+
+# Install a root-owned helper script that reads udev's exported environment safely
+# (never interpolating untrusted USB/BT ID_MODEL strings into /bin/sh -c).
+mkdir -p /usr/local/libexec
+cat > /usr/local/libexec/pm-udev-helper << 'HELPER'
+#!/bin/sh
+PIPE="/run/peripheral-monitor/udev-events"
+[ -p "$PIPE" ] || exit 0
+# Non-blocking write so udev never stalls if the agent isn't reading yet.
+printf '%s|%s|%s|%s\n' "${ACTION:-}" "${DEVPATH:-}" "${SUBSYSTEM:-}" "${ID_MODEL:-}" > "$PIPE" 2>/dev/null &
+HELPER
+chown root:root /usr/local/libexec/pm-udev-helper
+chmod 0755 /usr/local/libexec/pm-udev-helper
 
 cat > /etc/udev/rules.d/99-peripheral-monitor.rules << 'UDEV'
-# Peripheral Monitor — send device events to agent via named pipe
-ACTION=="add",    SUBSYSTEM=="usb",       RUN+="/bin/sh -c 'echo add|$env{DEVPATH}|usb|$env{ID_MODEL} >> /run/peripheral-monitor/udev-events 2>/dev/null || true'"
-ACTION=="remove", SUBSYSTEM=="usb",       RUN+="/bin/sh -c 'echo remove|$env{DEVPATH}|usb|$env{ID_MODEL} >> /run/peripheral-monitor/udev-events 2>/dev/null || true'"
-ACTION=="add",    SUBSYSTEM=="input",     RUN+="/bin/sh -c 'echo add|$env{DEVPATH}|input|$env{ID_MODEL} >> /run/peripheral-monitor/udev-events 2>/dev/null || true'"
-ACTION=="remove", SUBSYSTEM=="input",     RUN+="/bin/sh -c 'echo remove|$env{DEVPATH}|input|$env{ID_MODEL} >> /run/peripheral-monitor/udev-events 2>/dev/null || true'"
-ACTION=="add",    SUBSYSTEM=="bluetooth", RUN+="/bin/sh -c 'echo add|$env{DEVPATH}|bluetooth|$env{ID_MODEL} >> /run/peripheral-monitor/udev-events 2>/dev/null || true'"
-ACTION=="remove", SUBSYSTEM=="bluetooth", RUN+="/bin/sh -c 'echo remove|$env{DEVPATH}|bluetooth|$env{ID_MODEL} >> /run/peripheral-monitor/udev-events 2>/dev/null || true'"
+# Peripheral Monitor — send device events to agent via root-owned helper + FIFO
+ACTION=="add|remove", SUBSYSTEM=="usb|input|bluetooth", RUN+="/usr/local/libexec/pm-udev-helper"
 UDEV
 
 udevadm control --reload-rules 2>/dev/null || true
-ok "udev rules installed and reloaded"
+ok "udev rules and helper installed and reloaded"
 
-# Create tmpfiles.d entry so /run/peripheral-monitor survives reboots
+# Create tmpfiles.d entry so /run/peripheral-monitor and its FIFO survive reboots
 cat > /etc/tmpfiles.d/peripheral-monitor.conf << TMPF
-d $UDEV_PIPE_DIR 0755 $SERVICE_USER $SERVICE_USER -
+d $UDEV_PIPE_DIR 0750 root $SERVICE_USER -
+p $UDEV_PIPE_DIR/udev-events 0640 root $SERVICE_USER -
 TMPF
 systemd-tmpfiles --create 2>/dev/null || true
 ok "tmpfiles.d configured for $UDEV_PIPE_DIR"
+
+# Create shared folder inside $STATE_DIR and symlink it into real users' homes as root
+mkdir -p "$STATE_DIR/shared"
+chown -R "$SERVICE_USER:$SERVICE_USER" "$STATE_DIR"
+chmod 0755 "$STATE_DIR" "$STATE_DIR/shared"
+while IFS=: read -r _ _ uid _ _ home _; do
+    if [[ "$uid" =~ ^[0-9]+$ && "$uid" -ge 1000 && -d "$home" ]]; then
+        link="$home/PeripheralMonitorShared"
+        if [[ ! -e "$link" && ! -L "$link" ]]; then
+            ln -s "$STATE_DIR/shared" "$link" 2>/dev/null || true
+        fi
+    fi
+done < /etc/passwd
 
 # ══════════════════════════════════════════════════════════════════════════
 # STEP 6: Create systemd service
@@ -286,16 +318,16 @@ RestartSec=10
 TimeoutStopSec=30
 
 # Security hardening
-NoNewPrivileges=true
+# Note: NoNewPrivileges must remain false so pm-agent can invoke the sudoers-whitelisted
+# /sbin/shutdown command for remote Restart/Shutdown/CancelShutdown actions.
+NoNewPrivileges=false
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=$INSTALL_DIR/logs $INSTALL_DIR/data $UDEV_PIPE_DIR
+ReadWritePaths=$INSTALL_DIR/logs $INSTALL_DIR/data $UDEV_PIPE_DIR $STATE_DIR/shared
 PrivateTmp=true
-# Event history lives in $STATE_DIR. systemd creates it, owned by $SERVICE_USER, and
-# makes it writable despite ProtectSystem=strict. Without this the agent could not
-# create the folder, so the durable event history never worked on Linux.
+# Event history and shared folder live in $STATE_DIR.
 StateDirectory=peripheralmonitor
-StateDirectoryMode=0750
+StateDirectoryMode=0755
 
 # Logging → journald (also goes to agent's own log files via Serilog)
 StandardOutput=journal
@@ -324,8 +356,8 @@ if ! command -v Xorg &>/dev/null && ! command -v Xwayland &>/dev/null && [[ ! -d
     warn "No graphical desktop detected — installing SSH-only access (headless server)"
     # Ensure SSH is running for terminal-only Guacamole access
     if command -v systemctl &>/dev/null; then
-        systemctl enable ssh 2>/dev/null || systemctl enable openssh-server 2>/dev/null || true
-        systemctl start  ssh 2>/dev/null || systemctl start  openssh-server 2>/dev/null || true
+        systemctl enable ssh 2>/dev/null || systemctl enable sshd 2>/dev/null || systemctl enable openssh-server 2>/dev/null || true
+        systemctl start  ssh 2>/dev/null || systemctl start  sshd 2>/dev/null || systemctl start  openssh-server 2>/dev/null || true
     fi
     if systemctl is-enabled ssh &>/dev/null || systemctl is-enabled sshd &>/dev/null; then
         ok "SSH enabled for headless remote access via Guacamole"

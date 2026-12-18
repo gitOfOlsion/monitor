@@ -31,7 +31,19 @@
                 <p>Sign in to see your machines.</p>
             </div>
 
-            @if (ShowError)
+            @if (DemoExpired)
+            {
+                <div class="pm-alert pm-alert-error">
+                    Your 15-day demo trial has expired. Contact us if you would like to continue using Peripheral Monitor.
+                </div>
+            }
+            else if (LockedOut)
+            {
+                <div class="pm-alert pm-alert-error">
+                    This account is temporarily locked due to too many failed sign-in attempts. Please wait a few minutes and try again.
+                </div>
+            }
+            else if (ShowError)
             {
                 <div class="pm-alert pm-alert-error">
                     That username and password don't match. Please try again.
@@ -39,6 +51,7 @@
             }
 
             <form method="post" action="/auth/login">
+                <AntiforgeryToken />
                 <input type="hidden" name="returnUrl" value="@ReturnUrl" />
                 <div class="pm-field">
                     <label for="username">Username</label>
@@ -68,6 +81,8 @@
 </div>
 
 @code {
-    [Parameter, SupplyParameterFromQuery] public string? ReturnUrl  { get; set; }
-    [Parameter, SupplyParameterFromQuery] public bool   ShowError   { get; set; }
+    [Parameter, SupplyParameterFromQuery] public string? ReturnUrl   { get; set; }
+    [Parameter, SupplyParameterFromQuery] public bool    ShowError   { get; set; }
+    [Parameter, SupplyParameterFromQuery] public bool    DemoExpired { get; set; }
+    [Parameter, SupplyParameterFromQuery] public bool    LockedOut   { get; set; }
 }

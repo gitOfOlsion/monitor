@@ -1,6 +1,8 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.SignalR;
+using Microsoft.Net.Http.Headers;
 using PeripheralMonitor.Server.Hubs;
 using PeripheralMonitor.Server.Services;
 using PeripheralMonitor.Server.Data;
@@ -11,7 +13,7 @@ using System.Net.Http.Json;
 
 namespace PeripheralMonitor.Server.Controllers;
 
-// Internal API — only reachable inside the Docker network (Caddy never exposes /api/* to the public).
+// Internal API — protected by X-Internal-Key middleware (only callable by pm_web).
 // The Web tier authenticates the user via cookie, then forwards identity on every call via headers:
 //   X-Actor          = username
 //   X-Actor-Role     = SuperAdmin | InstitutionAdmin | Viewer
@@ -19,12 +21,20 @@ namespace PeripheralMonitor.Server.Controllers;
 
 public readonly record struct CallerCtx(string Actor, string Role, Guid? InstitutionId, string? Ip)
 {
-    public bool  IsSuperAdmin => Role == "SuperAdmin";
-    public Guid? Scope        => IsSuperAdmin ? null : InstitutionId;
+    public bool  IsSuperAdmin  => Role == "SuperAdmin";
+    public bool  HasValidScope => IsSuperAdmin || InstitutionId.HasValue;
+    public Guid? Scope         => IsSuperAdmin ? null : InstitutionId;
 }
 
 public abstract class ScopedController : ControllerBase
 {
+    private static readonly HashSet<string> ReservedWindowsNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+
     protected CallerCtx Caller()
     {
         var actor = Request.Headers["X-Actor"].FirstOrDefault() ?? "unknown";
@@ -32,6 +42,38 @@ public abstract class ScopedController : ControllerBase
         Guid? inst = Guid.TryParse(Request.Headers["X-Institution-Id"].FirstOrDefault(), out var g) ? g : null;
         var ip = HttpContext.Connection.RemoteIpAddress?.ToString();
         return new CallerCtx(actor, role, inst, ip);
+    }
+
+    /// <summary>
+    /// Fail-closed scope guard: rejects any non-SuperAdmin caller with no InstitutionId
+    /// so a missing/null InstitutionId can never be interpreted as global SuperAdmin scope.
+    /// </summary>
+    protected bool TryGetCaller(out CallerCtx caller, out IActionResult? failure)
+    {
+        caller = Caller();
+        if (!caller.HasValidScope)
+        {
+            failure = StatusCode(StatusCodes.Status403Forbidden, new { error = "Missing institution scope." });
+            return false;
+        }
+        failure = null;
+        return true;
+    }
+
+    protected static bool IsSafeFileName(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName)) return false;
+        if (fileName is "." or "..") return false;
+        if (fileName.Length > 255) return false;
+        if (fileName.Contains('/') || fileName.Contains('\\') || fileName.Contains(':') || fileName.Contains(".."))
+            return false;
+        if (fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return false;
+        if (fileName.Any(char.IsControl)) return false;
+        if (Path.GetFileName(fileName) != fileName) return false;
+        var baseName = Path.GetFileNameWithoutExtension(fileName);
+        if (ReservedWindowsNames.Contains(fileName) || ReservedWindowsNames.Contains(baseName))
+            return false;
+        return true;
     }
 }
 
@@ -54,13 +96,17 @@ public class AgentsController : ScopedController
     { _svc = svc; _audit = audit; _connections = connections; _tunnels = tunnels; _hub = hub; _config = config; _httpFactory = httpFactory; _metrics = metrics; _features = features; _log = log; }
 
     [HttpGet]
-    public async Task<IActionResult> GetAll() => Ok(await _svc.GetAgentsAsync(Caller().Scope));
+    public async Task<IActionResult> GetAll()
+    {
+        if (!TryGetCaller(out var c, out var err)) return err!;
+        return Ok(await _svc.GetAgentsAsync(c.Scope));
+    }
 
     /// <summary>Distinct subgroup names in scope, for assignment suggestions.</summary>
     [HttpGet("subgroups")]
     public async Task<IActionResult> GetSubgroups()
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         if (c.Role == "Viewer") return Forbid();
         return Ok(await _svc.GetSubgroupsAsync(c.Scope));
     }
@@ -69,7 +115,7 @@ public class AgentsController : ScopedController
     [HttpPut("{id:guid}/subgroup")]
     public async Task<IActionResult> SetSubgroup(Guid id, [FromBody] SetSubgroupRequest req)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         if (c.Role == "Viewer") return Forbid();
         var (ok, error, applied) = await _svc.SetSubgroupAsync(id, req.Subgroup, c.Scope);
         if (!ok) return BadRequest(new { error });
@@ -82,7 +128,7 @@ public class AgentsController : ScopedController
     [HttpPost("subgroups/move")]
     public async Task<IActionResult> MoveSubgroup([FromBody] MoveSubgroupRequest req)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         if (c.Role == "Viewer") return Forbid();
         var (ok, error, moved, applied) = await _svc.MoveSubgroupAsync(
             req.InstitutionId, req.FromSubgroup, req.ToSubgroup, c.Scope);
@@ -96,7 +142,8 @@ public class AgentsController : ScopedController
     [HttpGet("metrics")]
     public async Task<IActionResult> GetMetrics()
     {
-        var agents = await _svc.GetAgentsAsync(Caller().Scope);
+        if (!TryGetCaller(out var c, out var err)) return err!;
+        var agents = await _svc.GetAgentsAsync(c.Scope);
         var result = agents.Where(a => a.Status == "Approved").Select(a =>
         {
             var (cpu, ram, disk, ramUsedMb, diskActive, netKbps, cpuHist, ramHist, diskHist, netHist) = _metrics.Get(a.Id);
@@ -120,7 +167,8 @@ public class AgentsController : ScopedController
     [HttpPost("{id:guid}/approve")]
     public async Task<IActionResult> Approve(Guid id)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
+        if (c.Role == "Viewer") return Forbid();
         var (ok, token) = await _svc.ApproveAsync(id, c.Actor, c.Scope);
         if (ok) await _audit.LogAsync(c.Actor, c.Role, c.InstitutionId, "agent.approve", id.ToString(), null, c.Ip);
         return ok ? Ok(new { token }) : NotFound();
@@ -129,7 +177,8 @@ public class AgentsController : ScopedController
     [HttpPost("{id:guid}/reject")]
     public async Task<IActionResult> Reject(Guid id)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
+        if (c.Role == "Viewer") return Forbid();
         var ok = await _svc.RejectAsync(id, c.Scope);
         if (ok) await _audit.LogAsync(c.Actor, c.Role, c.InstitutionId, "agent.reject", id.ToString(), null, c.Ip);
         return ok ? Ok() : NotFound();
@@ -138,7 +187,8 @@ public class AgentsController : ScopedController
     [HttpDelete("{id:guid}")]
     public async Task<IActionResult> Delete(Guid id)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
+        if (c.Role == "Viewer") return Forbid();
         var ok = await _svc.DeleteAsync(id, c.Scope);
         if (ok) await _audit.LogAsync(c.Actor, c.Role, c.InstitutionId, "agent.delete", id.ToString(), null, c.Ip);
         return ok ? Ok() : NotFound();
@@ -152,7 +202,7 @@ public class AgentsController : ScopedController
     [HttpPost("{id:guid}/command")]
     public async Task<IActionResult> SendCommand(Guid id, [FromBody] SendCommandRequest req)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         if (c.Role == "Viewer") return Forbid();
 
         var agent = await _svc.GetAgentByIdAsync(id, c.Scope);
@@ -168,11 +218,13 @@ public class AgentsController : ScopedController
         if (!Enum.TryParse<AgentCommandType>(req.Type, ignoreCase: true, out var cmdType))
             return BadRequest(new { error = $"Unknown command type '{req.Type}'" });
 
+        int? delay = req.DelaySeconds.HasValue ? Math.Clamp(req.DelaySeconds.Value, 0, 86400) : null;
+
         var commandId = Guid.NewGuid().ToString("N");
-        var payload   = new AgentCommandPayload(commandId, cmdType, req.DelaySeconds);
+        var payload   = new AgentCommandPayload(commandId, cmdType, delay);
 
         // Fire the command at the agent, then wait briefly for an ack/result.
-        var waitTask = _connections.WaitForResult<AgentCommandResult>(commandId, TimeSpan.FromSeconds(15),
+        var waitTask = _connections.WaitForResult<AgentCommandResult>(commandId, id, TimeSpan.FromSeconds(15),
             () => new AgentCommandResult(commandId, false, "Timed out waiting for agent response"));
         await _hub.Clients.Client(connectionId).SendAsync("ExecuteCommand", payload);
         var result = await waitTask;
@@ -187,7 +239,7 @@ public class AgentsController : ScopedController
     [HttpGet("{id:guid}/files")]
     public async Task<IActionResult> ListSharedFiles(Guid id)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         var agent = await _svc.GetAgentByIdAsync(id, c.Scope);
         if (agent == null) return NotFound(new { error = "Agent not found or out of scope" });
         if (!await _features.IsEnabledAsync(FeatureCatalog.FileShare, id))
@@ -197,7 +249,7 @@ public class AgentsController : ScopedController
         if (connectionId == null) return BadRequest(new { error = "Agent is offline" });
 
         var commandId = Guid.NewGuid().ToString("N");
-        var waitTask = _connections.WaitForResult<SharedFolderListing>(commandId, TimeSpan.FromSeconds(15),
+        var waitTask = _connections.WaitForResult<SharedFolderListing>(commandId, id, TimeSpan.FromSeconds(15),
             () => new SharedFolderListing(commandId, false, "Timed out waiting for agent response", null, null));
         await _hub.Clients.Client(connectionId).SendAsync("ListSharedFolder", commandId);
         var listing = await waitTask;
@@ -208,9 +260,10 @@ public class AgentsController : ScopedController
 
     /// <summary>Push a file to the agent's shared folder. Max 50MB, filename only (no paths).</summary>
     [HttpPost("{id:guid}/files/push")]
+    [RequestSizeLimit(75L * 1024 * 1024)]
     public async Task<IActionResult> PushFile(Guid id, [FromBody] PushFileRequest req)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         if (c.Role == "Viewer") return Forbid();
 
         var agent = await _svc.GetAgentByIdAsync(id, c.Scope);
@@ -221,13 +274,18 @@ public class AgentsController : ScopedController
         var connectionId = _connections.GetConnectionId(id);
         if (connectionId == null) return BadRequest(new { error = "Agent is offline" });
 
-        if (string.IsNullOrWhiteSpace(req.FileName) || req.FileName.Contains('/') || req.FileName.Contains('\\') || req.FileName.Contains(".."))
+        if (!IsSafeFileName(req.FileName))
             return BadRequest(new { error = "Invalid file name" });
+
+        // 50 MB raw -> ~67 MB Base64
+        const int maxBase64Len = ((50 * 1024 * 1024 + 2) / 3) * 4 + 4;
+        if (string.IsNullOrEmpty(req.Base64Content) || req.Base64Content.Length > maxBase64Len)
+            return BadRequest(new { error = "File content is empty or exceeds the 50 MB limit." });
 
         var commandId = Guid.NewGuid().ToString("N");
         var payload   = new FilePushRequest(commandId, req.FileName, req.Base64Content);
 
-        var waitTask = _connections.WaitForResult<AgentCommandResult>(commandId, TimeSpan.FromSeconds(60),
+        var waitTask = _connections.WaitForResult<AgentCommandResult>(commandId, id, TimeSpan.FromSeconds(60),
             () => new AgentCommandResult(commandId, false, "Timed out waiting for agent response"));
         await _hub.Clients.Client(connectionId).SendAsync("PushFile", payload);
         var result = await waitTask;
@@ -242,7 +300,7 @@ public class AgentsController : ScopedController
     [HttpGet("{id:guid}/files/pull")]
     public async Task<IActionResult> PullFile(Guid id, [FromQuery] string fileName)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         if (c.Role == "Viewer") return Forbid();
 
         var agent = await _svc.GetAgentByIdAsync(id, c.Scope);
@@ -253,13 +311,13 @@ public class AgentsController : ScopedController
         var connectionId = _connections.GetConnectionId(id);
         if (connectionId == null) return BadRequest(new { error = "Agent is offline" });
 
-        if (string.IsNullOrWhiteSpace(fileName) || fileName.Contains('/') || fileName.Contains('\\') || fileName.Contains(".."))
+        if (!IsSafeFileName(fileName))
             return BadRequest(new { error = "Invalid file name" });
 
         var commandId = Guid.NewGuid().ToString("N");
         var payload   = new FilePullRequest(commandId, fileName);
 
-        var waitTask = _connections.WaitForResult<FilePullResult>(commandId, TimeSpan.FromSeconds(60),
+        var waitTask = _connections.WaitForResult<FilePullResult>(commandId, id, TimeSpan.FromSeconds(60),
             () => new FilePullResult(commandId, false, "Timed out waiting for agent response", null, null));
         await _hub.Clients.Client(connectionId).SendAsync("PullFile", payload);
         var result = await waitTask;
@@ -267,17 +325,21 @@ public class AgentsController : ScopedController
         await _audit.LogAsync(c.Actor, c.Role, c.InstitutionId, "agent.file.pull",
             $"{agent.MachineName}:{fileName}", result.Success ? "ok" : $"failed: {result.Message}", c.Ip);
 
-        if (!result.Success) return BadRequest(new { error = result.Message });
+        if (!result.Success || string.IsNullOrEmpty(result.Base64Content))
+            return BadRequest(new { error = result.Message ?? "Agent returned empty file content" });
 
-        var bytes = Convert.FromBase64String(result.Base64Content!);
-        return File(bytes, "application/octet-stream", result.FileName);
+        byte[] bytes;
+        try { bytes = Convert.FromBase64String(result.Base64Content); }
+        catch (FormatException) { return StatusCode(502, new { error = "Agent returned malformed file data." }); }
+
+        return File(bytes, "application/octet-stream", result.FileName ?? fileName);
     }
 
     /// <summary>Delete a file from the agent's shared folder. Filename only (no paths).</summary>
     [HttpDelete("{id:guid}/files")]
     public async Task<IActionResult> DeleteFile(Guid id, [FromQuery] string fileName)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         if (c.Role == "Viewer") return Forbid();
 
         var agent = await _svc.GetAgentByIdAsync(id, c.Scope);
@@ -288,13 +350,13 @@ public class AgentsController : ScopedController
         var connectionId = _connections.GetConnectionId(id);
         if (connectionId == null) return BadRequest(new { error = "Agent is offline" });
 
-        if (string.IsNullOrWhiteSpace(fileName) || fileName.Contains('/') || fileName.Contains('\\') || fileName.Contains(".."))
+        if (!IsSafeFileName(fileName))
             return BadRequest(new { error = "Invalid file name" });
 
         var commandId = Guid.NewGuid().ToString("N");
         var payload   = new FileDeleteRequest(commandId, fileName);
 
-        var waitTask = _connections.WaitForResult<FileDeleteResult>(commandId, TimeSpan.FromSeconds(30),
+        var waitTask = _connections.WaitForResult<FileDeleteResult>(commandId, id, TimeSpan.FromSeconds(30),
             () => new FileDeleteResult(commandId, false, "Timed out waiting for agent response"));
         await _hub.Clients.Client(connectionId).SendAsync("DeleteFile", payload);
         var result = await waitTask;
@@ -323,7 +385,7 @@ public class AgentsController : ScopedController
     [HttpGet("{id:guid}/remote-desktop")]
     public async Task<IActionResult> GetRemoteDesktopUrl(Guid id)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         if (c.Role == "Viewer") return Forbid();
 
         var agent = await _svc.GetAgentByIdAsync(id, c.Scope);
@@ -345,47 +407,49 @@ public class AgentsController : ScopedController
         var protocol = agent.Platform == "Linux" ? "vnc" : "rdp";
         var targetPort = protocol == "rdp" ? 3389 : 5900;
 
-        // Open the tunnel: agent connects to its own local RDP/VNC port and relays bytes
-        // back to a port we open here on the VPS, which Guacamole then connects to.
         var localPort = await _tunnels.StartTunnelAsync(id, targetPort, TimeSpan.FromMinutes(15));
         if (localPort == null)
             return StatusCode(503, new { error = "Could not establish a tunnel to the agent. It may have just gone offline." });
 
-        // "server" = this container's Docker-internal hostname, reachable by guacd
-        // on the shared "internal" network. The tunnel listener binds to all interfaces.
         const string connectionName = "session";
-
-        // Log exactly what we're sending to help diagnose auth/connection failures
         _log.LogInformation("RDP tunnel: host=server:{Port} protocol={Protocol} user={User} domain={Domain}",
             localPort.Value, protocol, creds.Value.Username, creds.Value.Domain ?? "(none)");
 
-        var payload = GuacamoleTokenBuilder.BuildEncryptedPayload(
-            jsonKey, connectionName, protocol, "server", localPort.Value,
-            creds.Value.Username, creds.Value.Password, creds.Value.Domain, TimeSpan.FromMinutes(20));
-
-        // POST to Guacamole's /api/tokens to exchange our signed payload for a real session token
-        var http = _httpFactory.CreateClient();
-        var tokenResp = await http.PostAsync("http://guacamole:8080/guacamole/api/tokens",
-            new FormUrlEncodedContent(new Dictionary<string, string> { ["data"] = payload }));
-
-        if (!tokenResp.IsSuccessStatusCode)
+        string? authToken;
+        try
         {
+            var payload = GuacamoleTokenBuilder.BuildEncryptedPayload(
+                jsonKey, connectionName, protocol, "server", localPort.Value,
+                creds.Value.Username, creds.Value.Password, creds.Value.Domain, TimeSpan.FromMinutes(20));
+
+            var http = _httpFactory.CreateClient();
+            using var tokenResp = await http.PostAsync("http://guacamole:8080/guacamole/api/tokens",
+                new FormUrlEncodedContent(new Dictionary<string, string> { ["data"] = payload }));
+
+            if (!tokenResp.IsSuccessStatusCode)
+            {
+                await _tunnels.StopTunnelAsync(id);
+                return StatusCode(502, new { error = $"Guacamole rejected the connection token (HTTP {(int)tokenResp.StatusCode})." });
+            }
+
+            var tokenJson = await tokenResp.Content.ReadFromJsonAsync<JsonElement>();
+            authToken = tokenJson.TryGetProperty("authToken", out var tokProp) ? tokProp.GetString() : null;
+        }
+        catch (Exception ex)
+        {
+            _log.LogError(ex, "Guacamole token exchange failed for agent {Agent}", id);
             await _tunnels.StopTunnelAsync(id);
-            return StatusCode(502, new { error = $"Guacamole rejected the connection token (HTTP {(int)tokenResp.StatusCode})." });
+            return StatusCode(502, new { error = "Failed to negotiate remote desktop session with Guacamole." });
         }
 
-        var tokenJson = await tokenResp.Content.ReadFromJsonAsync<JsonElement>();
-        var authToken = tokenJson.GetProperty("authToken").GetString();
         if (string.IsNullOrEmpty(authToken))
         {
             await _tunnels.StopTunnelAsync(id);
             return StatusCode(502, new { error = "Guacamole did not return an authToken." });
         }
 
-        // Build the client identifier: base64 of "connectionName\0c\0json" (NULL-separated)
         var idBytes = Encoding.UTF8.GetBytes($"{connectionName}\0c\0json");
         var clientId = Convert.ToBase64String(idBytes);
-
         var url = $"/remote/#/client/{clientId}?token={authToken}";
 
         await _audit.LogAsync(c.Actor, c.Role, c.InstitutionId, "agent.remote-desktop.connect", agent.MachineName, protocol, c.Ip);
@@ -405,23 +469,23 @@ public class EventsController : ScopedController
 
     [HttpGet]
     public async Task<IActionResult> Get([FromQuery] int count = 200, [FromQuery] Guid? agentId = null)
-        => Ok(await _svc.GetEventsAsync(count, Caller().Scope, agentId));
+    {
+        if (!TryGetCaller(out var c, out var err)) return err!;
+        return Ok(await _svc.GetEventsAsync(Math.Clamp(count, 1, 5000), c.Scope, agentId));
+    }
 
     /// <summary>Generate a filtered event report (for the Reports page / print-to-PDF).</summary>
     [HttpPost("report")]
     public async Task<IActionResult> Report([FromBody] ReportRequest req)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         if (c.Role == "Viewer") return Forbid();
 
         // Scope guard: non-superadmins are pinned to their own institution regardless of request.
         Guid? institutionId = c.IsSuperAdmin ? req.InstitutionId : c.InstitutionId;
 
-        // The Reports feature toggle governs whether an INSTITUTION ADMIN may use
-        // reporting. SuperAdmin always has reporting access (they manage the toggle
-        // itself), so only enforce the gate for non-superadmins.
-        if (!c.IsSuperAdmin && institutionId.HasValue &&
-            !await _features.IsEnabledForInstitutionAsync(FeatureCatalog.Reports, institutionId.Value))
+        if (!c.IsSuperAdmin &&
+            !await _features.IsEnabledForInstitutionAsync(FeatureCatalog.Reports, institutionId!.Value))
             return BadRequest(new { error = "The Reports feature is disabled for this institution." });
 
         var rows = await _svc.GetEventsReportAsync(
@@ -454,10 +518,10 @@ public class InstitutionsController : ScopedController
     [HttpGet]
     public async Task<IActionResult> GetAll()
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         var all = await _svc.GetInstitutionsAsync();
-        if (!c.IsSuperAdmin && c.InstitutionId.HasValue)
-            all = all.Where(i => i.Id == c.InstitutionId.Value).ToList();
+        if (!c.IsSuperAdmin)
+            all = all.Where(i => i.Id == c.InstitutionId!.Value).ToList();
         return Ok(all);
     }
 
@@ -466,7 +530,8 @@ public class InstitutionsController : ScopedController
     {
         var c = Caller();
         if (!c.IsSuperAdmin) return Forbid();
-        var inst = await _svc.CreateInstitutionAsync(r.Name, r.Type, r.ContactEmail);
+        if (string.IsNullOrWhiteSpace(r.Name)) return BadRequest(new { error = "Institution name is required" });
+        var inst = await _svc.CreateInstitutionAsync(r.Name.Trim(), r.Type, r.ContactEmail);
         await _audit.LogAsync(c.Actor, c.Role, null, "institution.create", inst.Name, null, c.Ip);
         return Ok(inst);
     }
@@ -474,20 +539,23 @@ public class InstitutionsController : ScopedController
     [HttpGet("{id:guid}/provision-token")]
     public async Task<IActionResult> ProvisionToken(Guid id, [FromQuery] Guid? templateId)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
+        if (c.Role == "Viewer") return Forbid();
         if (!c.IsSuperAdmin && c.InstitutionId != id) return Forbid();
-        return Ok(new { token = await _svc.GenerateProvisionTokenAsync(id, templateId) });
+        var token = await _svc.GenerateProvisionTokenAsync(id, templateId);
+        if (token == null) return NotFound(new { error = "Institution not found" });
+        return Ok(new { token });
     }
 
     /// <summary>
     /// Set or update RDP credentials for an institution (used by Guacamole for web-based remote desktop).
     /// SuperAdmin can set credentials for any institution; InstitutionAdmin only for their own.
-    /// Credentials are stored AES-256 encrypted using GUACAMOLE_SECRET as the key.
+    /// Credentials are stored AES-256-GCM encrypted using GUACAMOLE_SECRET as the key.
     /// </summary>
     [HttpPut("{id:guid}/rdp-credentials")]
     public async Task<IActionResult> SetRdpCredentials(Guid id, [FromBody] SetRdpCredentialsRequest req)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         if (c.Role == "Viewer") return Forbid();
         if (!c.IsSuperAdmin && c.InstitutionId != id) return Forbid();
 
@@ -503,7 +571,7 @@ public class InstitutionsController : ScopedController
     [HttpGet("{id:guid}/rdp-credentials")]
     public async Task<IActionResult> GetRdpCredentials(Guid id)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         if (c.Role == "Viewer") return Forbid();
         if (!c.IsSuperAdmin && c.InstitutionId != id) return Forbid();
 
@@ -523,12 +591,17 @@ public class UsersController : ScopedController
     public UsersController(UserService users, AuditService audit) { _users = users; _audit = audit; }
 
     [HttpGet]
-    public async Task<IActionResult> GetAll() => Ok(await _users.GetUsersAsync(Caller().Scope));
+    public async Task<IActionResult> GetAll()
+    {
+        if (!TryGetCaller(out var c, out var err)) return err!;
+        if (c.Role == "Viewer") return Forbid();
+        return Ok(await _users.GetUsersAsync(c.Scope));
+    }
 
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] CreateUserRequest req)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         if (c.Role != "SuperAdmin" && c.Role != "InstitutionAdmin") return Forbid();
         var (ok, error) = await _users.CreateUserAsync(req, c.Role, c.InstitutionId);
         if (!ok) return BadRequest(new { error });
@@ -539,7 +612,7 @@ public class UsersController : ScopedController
     [HttpPut("{id}")]
     public async Task<IActionResult> Update(string id, [FromBody] UpdateUserRequest req)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         if (c.Role != "SuperAdmin" && c.Role != "InstitutionAdmin") return Forbid();
         var (ok, error) = await _users.UpdateUserAsync(id, req.Email, req.Password, c.Role, c.InstitutionId);
         if (!ok) return BadRequest(new { error });
@@ -551,7 +624,7 @@ public class UsersController : ScopedController
     [HttpDelete("{id}")]
     public async Task<IActionResult> Delete(string id)
     {
-        var c = Caller();
+        if (!TryGetCaller(out var c, out var err)) return err!;
         if (c.Role != "SuperAdmin" && c.Role != "InstitutionAdmin") return Forbid();
         var (ok, error) = await _users.DeleteUserAsync(id, c.Role, c.InstitutionId, c.Actor);
         if (!ok) return BadRequest(new { error });
@@ -631,6 +704,12 @@ public class FeaturesController : ScopedController
         // Feature management is SuperAdmin-only.
         if (!c.IsSuperAdmin) return Forbid();
 
+        if (req.FeatureKey == FeatureCatalog.AppInstall && !string.IsNullOrWhiteSpace(req.ConfigJson))
+        {
+            try { _ = JsonSerializer.Deserialize<AppControlPolicy>(req.ConfigJson); }
+            catch (JsonException) { return BadRequest(new { error = "Invalid Application Control policy JSON." }); }
+        }
+
         try { await _features.SetAsync(req, c.Actor); }
         catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
 
@@ -648,21 +727,24 @@ public class FeaturesController : ScopedController
 
     private async Task RepushAppControlAsync(SetFeatureFlagRequest req)
     {
+        List<AgentEntity> agents;
         try
         {
-            // Determine which agents are affected
-            List<AgentEntity> agents;
             if (req.Scope == "Agent")
             {
                 var a = await _agents.GetAgentByIdAsync(req.ScopeId, null);
                 agents = a != null ? new List<AgentEntity> { a } : new();
             }
-            else // Institution scope → all its agents
+            else
             {
                 agents = await _agents.GetAgentsAsync(req.ScopeId);
             }
+        }
+        catch { return; }
 
-            foreach (var a in agents)
+        foreach (var a in agents)
+        {
+            try
             {
                 var conn = _connections.GetConnectionId(a.Id);
                 if (conn == null) continue; // offline; will get it on next connect
@@ -674,15 +756,15 @@ public class FeaturesController : ScopedController
                     var json = await _features.GetConfigAsync(FeatureCatalog.AppInstall, a.Id);
                     policy = string.IsNullOrWhiteSpace(json)
                         ? new AppControlPolicy { Enabled = true }
-                        : System.Text.Json.JsonSerializer.Deserialize<AppControlPolicy>(json) ?? new AppControlPolicy { Enabled = true };
+                        : JsonSerializer.Deserialize<AppControlPolicy>(json) ?? new AppControlPolicy { Enabled = true };
                     policy.Enabled = true;
                 }
                 else policy = new AppControlPolicy { Enabled = false };
 
                 await _hub.Clients.Client(conn).SendAsync("ApplyAppControlPolicy", policy);
             }
+            catch { /* isolate failure per agent so remaining online agents still receive policy */ }
         }
-        catch { /* best-effort live push; agents reconcile on reconnect anyway */ }
     }
 }
 
@@ -697,6 +779,7 @@ public class AuthValidationController : ScopedController
     { _users = users; _audit = audit; _demo = demo; }
 
     [HttpPost("validate")]
+    [EnableRateLimiting("auth")]
     public async Task<IActionResult> Validate([FromBody] ValidateLoginRequest req)
     {
         var result = await _users.ValidateAsync(req.UserName, req.Password);
@@ -740,6 +823,7 @@ public class DemoController : ControllerBase
 
     /// <summary>Create a self-service demo institution + admin.</summary>
     [HttpPost("signup")]
+    [EnableRateLimiting("public-form")]
     public async Task<IActionResult> Signup([FromBody] DemoSignupRequest req)
     {
         if (!_captcha.Validate(req.CaptchaToken, req.CaptchaAnswer))
@@ -764,7 +848,11 @@ public class AuditController : ScopedController
 
     [HttpGet]
     public async Task<IActionResult> Get([FromQuery] int count = 500)
-        => Ok(await _audit.GetLogsAsync(count, Caller().Scope));
+    {
+        if (!TryGetCaller(out var c, out var err)) return err!;
+        if (c.Role == "Viewer") return Forbid();
+        return Ok(await _audit.GetLogsAsync(Math.Clamp(count, 1, 5000), c.Scope));
+    }
 
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] CreateAuditRequest req)
@@ -781,9 +869,19 @@ public class AgentTemplatesController : ScopedController
     private readonly AgentService _svc;
     public AgentTemplatesController(AgentService svc) => _svc = svc;
 
-    [HttpGet] public async Task<IActionResult> GetAll() => Ok(await _svc.GetTemplatesAsync());
-    [HttpPost] public async Task<IActionResult> Create([FromBody] CreateTplRequest r)
-        => Ok(await _svc.CreateTemplateAsync(r.Name, r.Description));
+    [HttpGet]
+    public async Task<IActionResult> GetAll()
+    {
+        if (!TryGetCaller(out _, out var err)) return err!;
+        return Ok(await _svc.GetTemplatesAsync());
+    }
+
+    [HttpPost]
+    public async Task<IActionResult> Create([FromBody] CreateTplRequest r)
+    {
+        if (!Caller().IsSuperAdmin) return Forbid();
+        return Ok(await _svc.CreateTemplateAsync(r.Name, r.Description));
+    }
 }
 public record CreateTplRequest(string Name, string Description);
 
@@ -807,6 +905,7 @@ public class ContactController : ScopedController
 
     /// <summary>Public: submit a contact message (CAPTCHA + honeypot protected).</summary>
     [HttpPost]
+    [EnableRateLimiting("public-form")]
     public async Task<IActionResult> Submit([FromBody] ContactSubmitRequest req)
     {
         // Honeypot: a real person never sees or fills this field.
@@ -874,6 +973,10 @@ public class DownloadController : ScopedController
     [HttpGet("{institutionId:guid}/{platform}")]
     public async Task<IActionResult> DownloadAgent(Guid institutionId, string platform)
     {
+        if (!TryGetCaller(out var c, out var err)) return err!;
+        if (c.Role == "Viewer") return Forbid();
+        if (!c.IsSuperAdmin && c.InstitutionId != institutionId) return Forbid();
+
         platform = platform.ToLowerInvariant();
         if (platform != "windows" && platform != "linux")
             return BadRequest(new { error = "Platform must be 'windows' or 'linux'" });
@@ -884,7 +987,7 @@ public class DownloadController : ScopedController
         if (!_packages.IsPackageAvailable(platform))
             return NotFound(new { error = $"Agent package for '{platform}' is not built yet." });
 
-        var serverUrl = _config["PublicUrl"] ?? $"{Request.Scheme}://{Request.Host}";
+        var serverUrl = ResolvePublicUrl();
         var zipBytes  = _packages.BuildPackage(platform, institutionId, serverUrl);
         return File(zipBytes, "application/zip",
             $"peripheral-monitor-agent-{inst.Slug}-{platform}.zip");
@@ -898,6 +1001,12 @@ public class DownloadController : ScopedController
     [HttpGet("{institutionId:guid}/windows-installer")]
     public async Task DownloadWindowsInstaller(Guid institutionId, CancellationToken ct)
     {
+        if (!TryGetCaller(out var c, out _) || c.Role == "Viewer" || (!c.IsSuperAdmin && c.InstitutionId != institutionId))
+        {
+            Response.StatusCode = StatusCodes.Status403Forbidden;
+            return;
+        }
+
         var inst = await _agents.GetInstitutionAsync(institutionId);
         if (inst == null) { Response.StatusCode = StatusCodes.Status404NotFound; return; }
         if (!_packages.IsWindowsInstallerAvailable())
@@ -907,15 +1016,14 @@ public class DownloadController : ScopedController
             return;
         }
 
-        var serverUrl = _config["PublicUrl"] ?? $"{Request.Scheme}://{Request.Host}";
+        var serverUrl = ResolvePublicUrl();
         var (exePath, trailer) = _packages.GetWindowsInstaller(institutionId, serverUrl);
 
         await using var exe = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.Read,
                                              bufferSize: 81920, useAsync: true);
         Response.ContentType   = "application/vnd.microsoft.portable-executable";
         Response.ContentLength = exe.Length + trailer.Length;
-        Response.Headers.ContentDisposition =
-            new System.Net.Mime.ContentDisposition { FileName = $"PeripheralMonitorAgent-Setup-{inst.Slug}.exe" }.ToString();
+        SetAttachmentHeader($"PeripheralMonitorAgent-Setup-{inst.Slug}.exe");
         Response.Headers.CacheControl = "no-store"; // contains an enrolment token
         await exe.CopyToAsync(Response.Body, ct);
         await Response.Body.WriteAsync(trailer, ct);
@@ -928,6 +1036,12 @@ public class DownloadController : ScopedController
     [HttpGet("{institutionId:guid}/linux-installer")]
     public async Task DownloadLinuxInstaller(Guid institutionId, CancellationToken ct)
     {
+        if (!TryGetCaller(out var c, out _) || c.Role == "Viewer" || (!c.IsSuperAdmin && c.InstitutionId != institutionId))
+        {
+            Response.StatusCode = StatusCodes.Status403Forbidden;
+            return;
+        }
+
         var inst = await _agents.GetInstitutionAsync(institutionId);
         if (inst == null) { Response.StatusCode = StatusCodes.Status404NotFound; return; }
         if (!_packages.IsLinuxInstallerAvailable())
@@ -937,12 +1051,25 @@ public class DownloadController : ScopedController
             return;
         }
 
-        var serverUrl = _config["PublicUrl"] ?? $"{Request.Scheme}://{Request.Host}";
+        var serverUrl = ResolvePublicUrl();
         Response.ContentType = "application/octet-stream";
-        Response.Headers.ContentDisposition =
-            new System.Net.Mime.ContentDisposition { FileName = $"PeripheralMonitorAgent-Setup-{inst.Slug}.run" }.ToString();
+        SetAttachmentHeader($"PeripheralMonitorAgent-Setup-{inst.Slug}.run");
         Response.Headers.CacheControl = "no-store"; // contains an enrolment token
         await _packages.WriteLinuxInstallerAsync(Response.Body, institutionId, serverUrl, ct);
+    }
+
+    private string ResolvePublicUrl()
+    {
+        var configured = _config["PublicUrl"];
+        if (!string.IsNullOrWhiteSpace(configured)) return configured.TrimEnd('/');
+        return $"{Request.Scheme}://{Request.Host}".TrimEnd('/');
+    }
+
+    private void SetAttachmentHeader(string fileName)
+    {
+        var cd = new ContentDispositionHeaderValue("attachment");
+        cd.SetHttpFileName(fileName);
+        Response.Headers.ContentDisposition = cd.ToString();
     }
 
     [HttpGet("platforms")]

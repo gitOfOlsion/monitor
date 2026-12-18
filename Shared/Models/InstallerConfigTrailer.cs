@@ -61,4 +61,24 @@ public static class InstallerConfigTrailer
             return null;
         }
     }
+
+    /// <summary>
+    /// Returns the byte length of the executable excluding any valid appended config trailer.
+    /// If no valid trailer is present, returns the full file length.
+    /// </summary>
+    public static long GetExeLengthWithoutTrailer(string exePath)
+    {
+        using var fs = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (fs.Length < FooterSize) return fs.Length;
+
+        var footer = new byte[FooterSize];
+        fs.Seek(-FooterSize, SeekOrigin.End);
+        fs.ReadExactly(footer);
+        if (!footer.AsSpan(8).SequenceEqual(Magic)) return fs.Length;
+
+        var len = BinaryPrimitives.ReadInt64LittleEndian(footer.AsSpan(0, 8));
+        if (len <= 0 || len > MaxPayload || len > fs.Length - FooterSize) return fs.Length;
+
+        return fs.Length - FooterSize - len;
+    }
 }

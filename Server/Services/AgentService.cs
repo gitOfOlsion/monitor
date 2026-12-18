@@ -9,10 +9,11 @@ public class AgentService
 {
     private readonly IDbContextFactory<AppDbContext> _db;
     private readonly IConfiguration _config;
+    private readonly MetricsService _metrics;
     private readonly ILogger<AgentService> _log;
 
-    public AgentService(IDbContextFactory<AppDbContext> db, IConfiguration config, ILogger<AgentService> log)
-    { _db = db; _config = config; _log = log; }
+    public AgentService(IDbContextFactory<AppDbContext> db, IConfiguration config, MetricsService metrics, ILogger<AgentService> log)
+    { _db = db; _config = config; _metrics = metrics; _log = log; }
 
     private string JwtSecret => _config["Jwt:Secret"] ?? throw new InvalidOperationException("Jwt:Secret not configured");
 
@@ -45,7 +46,13 @@ public class AgentService
             db.Agents.Add(agent);
             _log.LogInformation("New agent: {Machine} ({Mac}) inst={Inst}", b.MachineName, b.MacAddress, b.InstitutionId);
         }
-        else { agent.IPAddress = b.IPAddress; agent.Platform = b.Platform.ToString(); }
+        else
+        {
+            agent.IPAddress = b.IPAddress;
+            // Never overwrite an already-approved agent's platform via unauthenticated UDP discovery.
+            if (agent.Status != "Approved" && agent.Platform == "Unknown")
+                agent.Platform = b.Platform.ToString();
+        }
 
         await db.SaveChangesAsync();
         return agent;
@@ -78,7 +85,11 @@ public class AgentService
         var a = await db.Agents.FindAsync(agentId);
         if (a == null || a.Status == "Approved") return false;
         if (callerInst.HasValue && a.InstitutionId != callerInst.Value) return false;
-        db.Agents.Remove(a); await db.SaveChangesAsync(); return true;
+        await db.FeatureFlags.Where(f => f.Scope == "Agent" && f.ScopeId == agentId).ExecuteDeleteAsync();
+        db.Agents.Remove(a);
+        await db.SaveChangesAsync();
+        _metrics.Remove(agentId);
+        return true;
     }
 
     /// <summary>Fetch an agent by ID, enforcing institution scope. Returns null if not found or out of scope.</summary>
@@ -193,7 +204,15 @@ public class AgentService
         string? loggedInUser = null, string? cpuName = null, int? cpuCores = null, long? ramMb = null, string? diskInfo = null)
     {
         await using var db = await _db.CreateDbContextAsync();
-        var a = await db.Agents.FirstOrDefaultAsync(x => x.MachineName == machineName && x.InstitutionId == institutionId);
+        var normalizedMac = string.IsNullOrWhiteSpace(macAddress) ? "unknown" : macAddress.Trim();
+        var hasRealMac = !normalizedMac.Equals("unknown", StringComparison.OrdinalIgnoreCase);
+
+        // Look up by (InstitutionId, MacAddress) first when MAC is real so machine renames
+        // don't violate the unique (InstitutionId, MacAddress) constraint; fall back to MachineName.
+        AgentEntity? a = null;
+        if (hasRealMac)
+            a = await db.Agents.FirstOrDefaultAsync(x => x.MacAddress == normalizedMac && x.InstitutionId == institutionId);
+        a ??= await db.Agents.FirstOrDefaultAsync(x => x.MachineName == machineName && x.InstitutionId == institutionId);
 
         // Auto-register: agent has a valid institution JWT but no DB record yet
         if (a == null)
@@ -206,28 +225,42 @@ public class AgentService
                 return (Guid.Empty, null);
             }
 
+            // If MAC is unknown, generate a stable per-machine fallback so multiple machines without a NIC don't collide on the unique index.
+            var storedMac = hasRealMac ? normalizedMac : $"unknown-{machineName}";
             a = new AgentEntity
             {
                 InstitutionId = institutionId,
                 MachineName   = machineName,
                 IPAddress     = "remote",
-                MacAddress    = macAddress ?? "unknown",
-                Platform      = platform ?? "Unknown",
+                MacAddress    = storedMac,
+                Platform      = string.IsNullOrWhiteSpace(platform) ? "Unknown" : platform,
                 FirstSeen     = DateTime.UtcNow,
                 Status        = "Approved",
                 ApprovedBy    = "auto-provision",
                 ApprovedAt    = DateTime.UtcNow
             };
             db.Agents.Add(a);
+            await db.SaveChangesAsync(); // persist before recording any initial login event
             _log.LogInformation("Auto-registered agent: {Machine} ({Mac}) [{Platform}] for institution {Inst}",
-                machineName, macAddress, platform, institutionId);
+                machineName, storedMac, platform, institutionId);
         }
 
-        // Update platform if it was previously Unknown
+        // Respect admin rejection — never auto-reapprove a rejected agent on heartbeat.
+        if (a.Status == "Rejected")
+            return (Guid.Empty, null);
+
+        // Keep machine name current if matched by MAC after a rename
+        if (!string.IsNullOrWhiteSpace(machineName) && a.MachineName != machineName)
+            a.MachineName = machineName;
+
+        // Update platform / MAC if previously unknown
         if (a.Platform == "Unknown" && !string.IsNullOrEmpty(platform) && platform != "Unknown")
             a.Platform = platform;
-        if (a.MacAddress == "unknown" && !string.IsNullOrEmpty(macAddress) && macAddress != "unknown")
-            a.MacAddress = macAddress;
+        if (hasRealMac && (a.MacAddress.Equals("unknown", StringComparison.OrdinalIgnoreCase) || a.MacAddress.StartsWith("unknown-", StringComparison.OrdinalIgnoreCase)))
+        {
+            var macTaken = await db.Agents.AnyAsync(x => x.InstitutionId == institutionId && x.MacAddress == normalizedMac && x.Id != a.Id);
+            if (!macTaken) a.MacAddress = normalizedMac;
+        }
 
         // Detect login/logout events by comparing previous vs current user
         DeviceChangedPayload? userEvent = null;
@@ -237,35 +270,36 @@ public class AgentService
             a.LoggedInUser = loggedInUser;
             if (!string.IsNullOrEmpty(loggedInUser) && string.IsNullOrEmpty(prevUser))
             {
-                // User logged in
                 userEvent = new DeviceChangedPayload(machineName, institutionId, "Connected",
                     "user-session", loggedInUser, "UserSession", "Active", ts);
             }
             else if (string.IsNullOrEmpty(loggedInUser) && !string.IsNullOrEmpty(prevUser))
             {
-                // User logged out
                 userEvent = new DeviceChangedPayload(machineName, institutionId, "Disconnected",
                     "user-session", prevUser!, "UserSession", "Ended", ts);
             }
             else if (!string.IsNullOrEmpty(loggedInUser) && !string.IsNullOrEmpty(prevUser))
             {
-                // User switched (logout + login)
                 userEvent = new DeviceChangedPayload(machineName, institutionId, "Connected",
                     "user-session", loggedInUser, "UserSession", "Switched", ts);
             }
-            // Persist the login/logout event
-            if (userEvent != null) await RecordDeviceEventAsync(userEvent);
         }
 
         a.LastHeartbeat = ts;
         a.DeviceCount   = count;
-        a.Status        = "Approved";
+        if (a.Status == "Offline")
+            a.Status = "Approved";
         // Update hardware info when provided (collected once on agent startup, non-null after first heartbeat)
         if (!string.IsNullOrEmpty(cpuName))  a.CpuName  = cpuName;
         if (cpuCores.HasValue)               a.CpuCores = cpuCores;
         if (ramMb.HasValue)                  a.RamMb    = ramMb;
         if (!string.IsNullOrEmpty(diskInfo)) a.DiskInfo = diskInfo;
         await db.SaveChangesAsync();
+
+        // Persist the login/logout event after the agent row is guaranteed to exist in DB
+        if (userEvent != null)
+            await RecordDeviceEventAsync(userEvent);
+
         return (a.Id, userEvent);
     }
 
@@ -335,8 +369,16 @@ public class AgentService
 
         if (institutionId.HasValue) q = q.Where(e => e.Agent.InstitutionId == institutionId.Value);
         if (agentIds is { Count: > 0 }) q = q.Where(e => agentIds.Contains(e.AgentId));
-        if (fromUtc.HasValue) q = q.Where(e => e.Timestamp >= fromUtc.Value);
-        if (toUtc.HasValue)   q = q.Where(e => e.Timestamp <= toUtc.Value);
+        if (fromUtc.HasValue)
+        {
+            var from = NormalizeUtc(fromUtc.Value);
+            q = q.Where(e => e.Timestamp >= from);
+        }
+        if (toUtc.HasValue)
+        {
+            var to = NormalizeUtc(toUtc.Value);
+            q = q.Where(e => e.Timestamp <= to);
+        }
         if (!string.IsNullOrWhiteSpace(category))  q = q.Where(e => e.Category == category);
         if (!string.IsNullOrWhiteSpace(eventType)) q = q.Where(e => e.EventType == eventType);
         if (!string.IsNullOrWhiteSpace(status))    q = q.Where(e => e.Status == status);
@@ -384,11 +426,11 @@ public class AgentService
         return inst;
     }
 
-    public async Task<string> GenerateProvisionTokenAsync(Guid institutionId, Guid? templateId)
+    public async Task<string?> GenerateProvisionTokenAsync(Guid institutionId, Guid? templateId)
     {
         await using var db = await _db.CreateDbContextAsync();
         if (!await db.Institutions.AnyAsync(i => i.Id == institutionId))
-            throw new InvalidOperationException("Institution not found");
+            return null;
         return JwtHelper.GenerateAgentToken("__PROVISIONED__", "__PENDING__", institutionId, JwtSecret);
     }
 
@@ -413,11 +455,22 @@ public class AgentService
         return await db.DeviceCategories.OrderBy(c => c.Name).ToListAsync();
     }
 
-    private static string MakeSlug(string name) =>
-        System.Text.RegularExpressions.Regex.Replace(
+    private static DateTime NormalizeUtc(DateTime dt) => dt.Kind switch
+    {
+        DateTimeKind.Utc   => dt,
+        DateTimeKind.Local => dt.ToUniversalTime(),
+        _                  => DateTime.SpecifyKind(dt, DateTimeKind.Utc)
+    };
+
+    private static string MakeSlug(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return "institution";
+        var s = System.Text.RegularExpressions.Regex.Replace(
             System.Text.RegularExpressions.Regex.Replace(
                 name.ToLowerInvariant().Replace(" ", "-"), @"[^a-z0-9\-]", ""),
             @"-+", "-").Trim('-');
+        return s.Length > 0 ? s : "institution";
+    }
 
     // ── RDP Credentials (stored encrypted per institution) ─────────────────
     public async Task<(string Username, string Password, string? Domain)?> GetRdpCredentialsAsync(Guid institutionId)

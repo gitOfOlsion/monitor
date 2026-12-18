@@ -58,10 +58,9 @@ internal static class WindowsSetup
     /// </summary>
     public static bool TryParse(string[] args, out SetupOptions options)
     {
-        var flags = args.Select(a => a.ToLowerInvariant()).ToHashSet();
-        var verb  = flags.Contains("install") ? "install"
-                  : flags.Contains("uninstall") ? "uninstall"
-                  : null;
+        var first = args.Length > 0 ? args[0].ToLowerInvariant() : null;
+        var verb  = first is "install" or "uninstall" ? first : null;
+        var flags = args.Skip(verb != null ? 1 : 0).Select(a => a.ToLowerInvariant()).ToHashSet();
 
         if (verb == null && args.Length == 0 && !WindowsServiceHelpers.IsWindowsService()
             && !SamePath(SelfPath, InstalledExe)
@@ -144,7 +143,7 @@ internal static class WindowsSetup
         LockFolder(InstallDir);
         LockFolder(DataDir);
         if (!SamePath(SelfPath, InstalledExe))
-            CopyWithRetry(SelfPath, InstalledExe);
+            CopyWithoutTrailer(SelfPath, InstalledExe);
         Ok("Agent binary installed");
 
         if (embedded != null)
@@ -204,6 +203,9 @@ internal static class WindowsSetup
         Ok("Uninstall entry removed");
 
         Step("Removing files...");
+        // Explicitly remove appsettings.local.json (contains JWT) before exiting so a locked exe never leaves secrets behind.
+        try { if (File.Exists(LocalConfig)) File.Delete(LocalConfig); } catch { }
+
         if (o.Purge && Directory.Exists(DataDir))
         {
             Directory.Delete(DataDir, recursive: true);
@@ -212,12 +214,14 @@ internal static class WindowsSetup
         else Info($"Event history kept in {DataDir} (use --purge to delete it).");
 
         // This exe usually runs from the install folder and can't delete itself, so a
-        // hidden helper waits for this process to exit and then removes the folder.
+        // hidden helper waits for this process to exit and retries folder removal.
         var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
         { UseShellExecute = false, CreateNoWindow = true };
         foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
-                 $"Wait-Process -Id {Environment.ProcessId} -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1; " +
-                 $"Remove-Item -LiteralPath '{InstallDir}' -Recurse -Force -ErrorAction SilentlyContinue" })
+                 $"Wait-Process -Id {Environment.ProcessId} -ErrorAction SilentlyContinue; " +
+                 $"for ($i=0; $i -lt 10; $i++) {{ Start-Sleep -Seconds 1; " +
+                 $"Remove-Item -LiteralPath '{InstallDir}' -Recurse -Force -ErrorAction SilentlyContinue; " +
+                 $"if (-not (Test-Path -LiteralPath '{InstallDir}')) {{ break }} }}" })
             psi.ArgumentList.Add(a);
         Process.Start(psi)?.Dispose();
         Ok($"{InstallDir} will be deleted when this window closes");
@@ -255,11 +259,30 @@ internal static class WindowsSetup
         }
     }
 
-    private static void CopyWithRetry(string from, string to)
+    /// <summary>
+    /// Copies the agent binary without any appended InstallerConfigTrailer so a rotated JWT
+    /// in appsettings.local.json is never overwritten by a stale embedded trailer on repair.
+    /// </summary>
+    private static void CopyWithoutTrailer(string from, string to)
     {
+        var copyLen = InstallerConfigTrailer.GetExeLengthWithoutTrailer(from);
         for (var attempt = 1; ; attempt++)
         {
-            try { File.Copy(from, to, overwrite: true); return; }
+            try
+            {
+                using var src = new FileStream(from, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var dst = new FileStream(to, FileMode.Create, FileAccess.Write, FileShare.None);
+                var remaining = copyLen;
+                var buf = new byte[81920];
+                while (remaining > 0)
+                {
+                    var n = src.Read(buf, 0, (int)Math.Min(buf.Length, remaining));
+                    if (n <= 0) break;
+                    dst.Write(buf, 0, n);
+                    remaining -= n;
+                }
+                return;
+            }
             catch (IOException) when (attempt < 10) { Thread.Sleep(1000); }
         }
     }
@@ -282,11 +305,14 @@ internal static class WindowsSetup
     /// </summary>
     private static void LockFolder(string path)
     {
+        // 1. Set Administrators as owner and immediately cut inheritance on the root
+        //    BEFORE resetting child ACLs so secrets never transiently inherit C:\ ACLs.
         Exec("icacls.exe", path, "/setowner", "*S-1-5-32-544", "/T", "/C", "/Q");
-        Exec("icacls.exe", path, "/reset", "/T", "/C", "/Q");
         var code = Exec("icacls.exe", path, "/inheritance:r", "/grant:r",
-                       "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/Q");
+                        "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/Q");
         if (code != 0) throw new InvalidOperationException($"Could not secure {path} (icacls exit {code}).");
+        // 2. Reset children so they inherit only the locked root ACL.
+        Exec("icacls.exe", path, "/reset", "/T", "/C", "/Q");
     }
 
     private static void RemoveLegacyAccount()

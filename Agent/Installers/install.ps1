@@ -22,12 +22,15 @@ function Write-Fail($msg) { Write-Host "    [FAIL] $msg" -ForegroundColor Red }
 function Lock-Folder($path) {
     # 1. Administrators own everything (an owner can always rewrite permissions)
     & icacls.exe $path /setowner '*S-1-5-32-544' /T /C /Q | Out-Null
-    # 2. Drop every explicit rule. Older installers turned the inherited
-    #    "Authenticated Users: Modify" into an explicit rule, which step 3 alone keeps.
-    & icacls.exe $path /reset /T /C /Q | Out-Null
-    # 3. Cut inheritance and allow only SYSTEM + Administrators; children inherit this.
+    # 2. Cut inheritance on the root FIRST and grant SYSTEM + Administrators only so
+    #    existing secrets never transiently inherit C:\ Authenticated Users Modify ACLs.
     & icacls.exe $path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' /Q | Out-Null
-    if ($LASTEXITCODE -ne 0) { Write-Warn "Could not set permissions on $path (icacls exit $LASTEXITCODE)"; return }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Fail "Could not secure $path (icacls exit $LASTEXITCODE) - aborting."
+        exit 1
+    }
+    # 3. Reset child explicit rules so all children inherit only the locked root ACL.
+    & icacls.exe $path /reset /T /C /Q | Out-Null
     Write-Ok "Permissions set - only SYSTEM and Administrators can access $path"
 }
 
@@ -133,6 +136,8 @@ if (-not (Test-Path $InstallPath)) {
 }
 New-Item -ItemType Directory -Path "$InstallPath\logs" -Force | Out-Null
 New-Item -ItemType Directory -Path "$InstallPath\data" -Force | Out-Null
+# Lock $InstallPath BEFORE copying appsettings.local.json (JWT) or the agent binary.
+Lock-Folder $InstallPath
 
 # Persistent data directory in ProgramData. This holds the durable event outbox
 # and the permanent event history (outbox.jsonl / history.jsonl). It lives OUTSIDE
@@ -169,12 +174,12 @@ if ($existingSvc) {
         Start-Sleep -Seconds 1
         $waited++
     }
-
-    # Also kill any lingering agent process not managed by SCM, just in case
-    Get-Process -Name 'PeripheralMonitor.Agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 1
     Write-Ok "Service stopped (binary released for overwrite)"
 }
+
+# Always stop any lingering agent process (even if started outside SCM) before copying.
+Get-Process -Name 'PeripheralMonitor.Agent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 1
 
 $scriptDir  = Split-Path -Parent $MyInvocation.MyCommand.Path
 $agentFiles = Get-ChildItem $scriptDir -Exclude 'install.ps1','install.bat','install.sh','*.service','*.rules'
@@ -222,28 +227,24 @@ if (-not (Test-Path $exePath)) {
     exit 1
 }
 
+$quotedBinPath = "`"$exePath`""
 $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($existing) {
-    Write-Warn "Service already exists - stopping and removing..."
+    Write-Step "Updating existing service '$ServiceName'..."
     Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
-    & sc.exe delete $ServiceName | Out-Null
-    Start-Sleep -Seconds 2
+    & sc.exe config $ServiceName binPath= $quotedBinPath start= auto obj= "LocalSystem" DisplayName= "Peripheral Monitor Agent" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Fail "sc.exe config failed (exit $LASTEXITCODE)"
+        exit 1
+    }
+} else {
+    New-Service -Name $ServiceName `
+                -BinaryPathName $quotedBinPath `
+                -DisplayName 'Peripheral Monitor Agent' `
+                -Description 'Monitors peripheral devices and reports to the central dashboard' `
+                -StartupType Automatic | Out-Null
+    & sc.exe config $ServiceName obj= "LocalSystem" | Out-Null
 }
-
-# Run as LocalSystem. The dedicated low-privilege account cannot query other
-# users' session info via the WTS API (WTSQuerySessionInformation returns
-# access-denied), so the logged-in user can never be detected. LocalSystem has
-# the SeTcbPrivilege and session-query rights needed. A monitoring agent that
-# already needs broad WMI and RDP-tunnel access is appropriately run as SYSTEM.
-New-Service -Name $ServiceName `
-            -BinaryPathName $exePath `
-            -DisplayName 'Peripheral Monitor Agent' `
-            -Description 'Monitors peripheral devices and reports to the central dashboard' `
-            -StartupType Automatic | Out-Null
-
-# New-Service defaults to LocalSystem when no -Credential is supplied.
-# Explicitly set it to be certain (handles the case of an pre-existing service def).
-& sc.exe config $ServiceName obj= "LocalSystem" | Out-Null
 
 Write-Ok "Service '$ServiceName' registered (running as LocalSystem)"
 

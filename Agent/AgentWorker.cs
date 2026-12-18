@@ -1,5 +1,7 @@
 using System.IdentityModel.Tokens.Jwt;
+using System.Runtime.Versioning;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.SignalR.Client;
 using PeripheralMonitor.Agent.Services;
 using PeripheralMonitor.Shared.Models;
@@ -116,12 +118,16 @@ public class AgentWorker : BackgroundService
 
     private static string? QueryWtsString(IntPtr server, int sessionId, int infoClass)
     {
-        if (WTSQuerySessionInformation(server, sessionId, infoClass, out var buffer, out var bytes) && bytes > 2)
+        if (!WTSQuerySessionInformation(server, sessionId, infoClass, out var buffer, out var bytes))
+            return null;
+        try
         {
-            try { return System.Runtime.InteropServices.Marshal.PtrToStringUni(buffer); }
-            finally { WTSFreeMemory(buffer); }
+            return bytes > 2 ? System.Runtime.InteropServices.Marshal.PtrToStringUni(buffer) : null;
         }
-        return null;
+        finally
+        {
+            if (buffer != IntPtr.Zero) WTSFreeMemory(buffer);
+        }
     }
 
     private static string RunCommand(string exe, string args)
@@ -138,9 +144,15 @@ public class AgentWorker : BackgroundService
             };
             using var proc = System.Diagnostics.Process.Start(psi);
             if (proc == null) return "";
-            var output = proc.StandardOutput.ReadToEnd();
-            proc.WaitForExit(3000);
-            return output;
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(3000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return "";
+            }
+            _ = stderrTask.GetAwaiter().GetResult();
+            return stdoutTask.GetAwaiter().GetResult();
         }
         catch { return ""; }
     }
@@ -150,14 +162,25 @@ public class AgentWorker : BackgroundService
         try
         {
             var psi = new System.Diagnostics.ProcessStartInfo("who")
-            { RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true };
+            { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
             using var proc = System.Diagnostics.Process.Start(psi);
             if (proc != null)
             {
-                var output = proc.StandardOutput.ReadToEnd();
-                proc.WaitForExit();
+                var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+                var stderrTask = proc.StandardError.ReadToEndAsync();
+                if (!proc.WaitForExit(3000))
+                {
+                    try { proc.Kill(entireProcessTree: true); } catch { }
+                    return null;
+                }
+                _ = stderrTask.GetAwaiter().GetResult();
+                var output = stdoutTask.GetAwaiter().GetResult();
                 var line = output.Split('\n').FirstOrDefault(l => l.Contains(":0") || l.Contains("tty"));
-                if (line != null) return line.Split(' ')[0];
+                if (line != null)
+                {
+                    var parts = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length > 0) return parts[0];
+                }
             }
         }
         catch { }
@@ -171,7 +194,6 @@ public class AgentWorker : BackgroundService
     private static (string? cpu, int? cores, long? ramMb, string? disk) GetHardwareInfo()
     {
         if (_hwCollected) return _hwCache;
-        _hwCollected = true;
         try
         {
             if (OperatingSystem.IsWindows())
@@ -181,43 +203,62 @@ public class AgentWorker : BackgroundService
 
                 // CPU
                 string? cpuName = null; int? cores = null;
-                using var cpuQ = new System.Management.ManagementObjectSearcher(scope,
-                    new System.Management.ObjectQuery("SELECT Name, NumberOfLogicalProcessors FROM Win32_Processor"));
-                foreach (System.Management.ManagementObject o in cpuQ.Get())
+                using (var cpuQ = new System.Management.ManagementObjectSearcher(scope,
+                    new System.Management.ObjectQuery("SELECT Name, NumberOfLogicalProcessors FROM Win32_Processor")))
+                using (var results = cpuQ.Get())
                 {
-                    cpuName = o["Name"]?.ToString()?.Trim();
-                    cores   = Convert.ToInt32(o["NumberOfLogicalProcessors"]);
-                    break;
+                    foreach (System.Management.ManagementObject o in results)
+                    {
+                        using (o)
+                        {
+                            cpuName = o["Name"]?.ToString()?.Trim();
+                            cores   = Convert.ToInt32(o["NumberOfLogicalProcessors"]);
+                            break;
+                        }
+                    }
                 }
 
                 // RAM
                 long? ramMb = null;
-                using var ramQ = new System.Management.ManagementObjectSearcher(scope,
-                    new System.Management.ObjectQuery("SELECT TotalPhysicalMemory FROM Win32_ComputerSystem"));
-                foreach (System.Management.ManagementObject o in ramQ.Get())
+                using (var ramQ = new System.Management.ManagementObjectSearcher(scope,
+                    new System.Management.ObjectQuery("SELECT TotalPhysicalMemory FROM Win32_ComputerSystem")))
+                using (var results = ramQ.Get())
                 {
-                    var bytes = Convert.ToInt64(o["TotalPhysicalMemory"]);
-                    ramMb = bytes / (1024 * 1024);
-                    break;
+                    foreach (System.Management.ManagementObject o in results)
+                    {
+                        using (o)
+                        {
+                            var bytes = Convert.ToInt64(o["TotalPhysicalMemory"]);
+                            ramMb = bytes / (1024 * 1024);
+                            break;
+                        }
+                    }
                 }
 
                 // Disks
                 var disks = new List<string>();
-                using var diskQ = new System.Management.ManagementObjectSearcher(scope,
-                    new System.Management.ObjectQuery("SELECT Model, Size, MediaType FROM Win32_DiskDrive"));
-                foreach (System.Management.ManagementObject o in diskQ.Get())
+                using (var diskQ = new System.Management.ManagementObjectSearcher(scope,
+                    new System.Management.ObjectQuery("SELECT Model, Size, MediaType FROM Win32_DiskDrive")))
+                using (var results = diskQ.Get())
                 {
-                    var model     = o["Model"]?.ToString()?.Trim() ?? "Disk";
-                    var sizeBytes = Convert.ToInt64(o["Size"] ?? 0L);
-                    var sizeGb    = sizeBytes / (1024L * 1024 * 1024);
-                    var media     = o["MediaType"]?.ToString() ?? "";
-                    var kind      = media.Contains("SSD", StringComparison.OrdinalIgnoreCase) || model.Contains("SSD", StringComparison.OrdinalIgnoreCase) ? "SSD"
-                                  : media.Contains("NVM", StringComparison.OrdinalIgnoreCase) || model.Contains("NVM", StringComparison.OrdinalIgnoreCase) ? "NVMe"
-                                  : "HDD";
-                    disks.Add($"{kind} {sizeGb}GB");
+                    foreach (System.Management.ManagementObject o in results)
+                    {
+                        using (o)
+                        {
+                            var model     = o["Model"]?.ToString()?.Trim() ?? "Disk";
+                            var sizeBytes = Convert.ToInt64(o["Size"] ?? 0L);
+                            var sizeGb    = sizeBytes / (1024L * 1024 * 1024);
+                            var media     = o["MediaType"]?.ToString() ?? "";
+                            var kind      = media.Contains("SSD", StringComparison.OrdinalIgnoreCase) || model.Contains("SSD", StringComparison.OrdinalIgnoreCase) ? "SSD"
+                                          : media.Contains("NVM", StringComparison.OrdinalIgnoreCase) || model.Contains("NVM", StringComparison.OrdinalIgnoreCase) ? "NVMe"
+                                          : "HDD";
+                            disks.Add($"{kind} {sizeGb}GB");
+                        }
+                    }
                 }
 
                 _hwCache = (cpuName, cores, ramMb, disks.Count > 0 ? string.Join(", ", disks) : null);
+                if (cpuName != null || ramMb.HasValue) _hwCollected = true;
             }
             else
             {
@@ -235,14 +276,15 @@ public class AgentWorker : BackgroundService
                     ramMb = kb / 1024;
 
                 _hwCache = (cpuName, cores, ramMb, null);
+                if (cpuName != null || ramMb.HasValue) _hwCollected = true;
             }
         }
-        catch { /* non-fatal, return whatever we got */ }
+        catch { /* non-fatal, retry on next heartbeat */ }
         return _hwCache;
     }
 
     // ── Live utilisation sampling ────────────────────────────────────────
-    private (double? cpu, double? ramPct, double? diskPct, long? ramUsedMb, double? diskActive, double? netKbps) GetLiveMetrics()
+    private async Task<(double? cpu, double? ramPct, double? diskPct, long? ramUsedMb, double? diskActive, double? netKbps)> GetLiveMetricsAsync(CancellationToken ct)
     {
         double? cpu = null, ramPct = null, diskPct = null, diskActive = null, netKbps = null;
         long? ramUsedMb = null;
@@ -250,7 +292,7 @@ public class AgentWorker : BackgroundService
         {
             if (OperatingSystem.IsWindows())
             {
-                var m = WindowsLiveMetrics();
+                var m = await WindowsLiveMetricsAsync(ct);
                 cpu = m.cpu;
                 diskActive = m.diskActive;
                 netKbps = m.netKbps;
@@ -263,7 +305,7 @@ public class AgentWorker : BackgroundService
             }
             else
             {
-                var m = LinuxLiveMetrics();
+                var m = await LinuxLiveMetricsAsync(ct);
                 cpu = m.cpu;
                 ramUsedMb = m.ramUsedMb;
                 ramPct = m.ramTotalMb > 0 ? 100.0 * m.ramUsedMb / m.ramTotalMb : null;
@@ -279,6 +321,7 @@ public class AgentWorker : BackgroundService
             if (di.IsReady && di.TotalSize > 0)
                 diskPct = 100.0 * (di.TotalSize - di.AvailableFreeSpace) / di.TotalSize;
         }
+        catch (OperationCanceledException) { throw; }
         catch { /* non-fatal */ }
 
         return (Round(cpu), Round(ramPct), Round(diskPct), ramUsedMb, Round(diskActive), Round(netKbps));
@@ -287,7 +330,8 @@ public class AgentWorker : BackgroundService
     private static double? Round(double? v) => v.HasValue ? Math.Round(v.Value, 1) : null;
 
     // Returns accurate Task-Manager-equivalent metrics via WMI formatted perf data.
-    private (double? cpu, long ramAvail, long ramTotal, double? diskActive, double? netKbps) WindowsLiveMetrics()
+    [SupportedOSPlatform("windows")]
+    private async Task<(double? cpu, long ramAvail, long ramTotal, double? diskActive, double? netKbps)> WindowsLiveMetricsAsync(CancellationToken ct)
     {
         double? cpu = null, diskActive = null, netKbps = null;
         long ramAvail = 0, ramTotal = 0;
@@ -296,71 +340,88 @@ public class AgentWorker : BackgroundService
             var scope = new System.Management.ManagementScope(@"\\.\root\cimv2");
             scope.Connect();
 
-            // CPU via two raw-counter samples 250ms apart. PercentProcessorTime on the
-            // raw class is cumulative "100ns busy" units per processor; we use the
-            // _Total instance's PercentProcessorTime + TimeStamp_Sys100NS pair and the
-            // standard formula: busy% = 100 * (1 - idleDelta/totalDelta).
-            // Simpler & robust: use PerfRawData PercentIdleTime is not present, so we
-            // sample the formatted class TWICE — the second read returns a real value.
             double ReadFormattedCpu()
             {
                 using var q = new System.Management.ManagementObjectSearcher(scope,
                     new System.Management.ObjectQuery(
                         "SELECT PercentProcessorTime FROM Win32_PerfFormattedData_PerfOS_Processor WHERE Name='_Total'"));
-                foreach (System.Management.ManagementObject o in q.Get())
-                    if (o["PercentProcessorTime"] != null)
-                        return Convert.ToDouble(o["PercentProcessorTime"]);
+                using var results = q.Get();
+                foreach (System.Management.ManagementObject o in results)
+                {
+                    using (o)
+                    {
+                        if (o["PercentProcessorTime"] != null)
+                            return Convert.ToDouble(o["PercentProcessorTime"]);
+                    }
+                }
                 return -1;
             }
-            // First read primes the counter; second (after a short wait) is accurate.
-            ReadFormattedCpu();
-            System.Threading.Thread.Sleep(300);
-            var c = ReadFormattedCpu();
-            if (c >= 0) cpu = c;
-
-            // RAM (KB → bytes)
-            using (var q = new System.Management.ManagementObjectSearcher(scope,
-                new System.Management.ObjectQuery("SELECT FreePhysicalMemory, TotalVisibleMemorySize FROM Win32_OperatingSystem")))
-            {
-                foreach (System.Management.ManagementObject o in q.Get())
-                {
-                    ramAvail = Convert.ToInt64(o["FreePhysicalMemory"]) * 1024;
-                    ramTotal = Convert.ToInt64(o["TotalVisibleMemorySize"]) * 1024;
-                    break;
-                }
-            }
-
-            // Disk activity: formatted PercentDiskTime, sampled twice like CPU.
             double ReadDisk()
             {
                 using var q = new System.Management.ManagementObjectSearcher(scope,
                     new System.Management.ObjectQuery(
                         "SELECT PercentDiskTime FROM Win32_PerfFormattedData_PerfDisk_PhysicalDisk WHERE Name='_Total'"));
-                foreach (System.Management.ManagementObject o in q.Get())
-                    if (o["PercentDiskTime"] != null)
-                        return Convert.ToDouble(o["PercentDiskTime"]);
+                using var results = q.Get();
+                foreach (System.Management.ManagementObject o in results)
+                {
+                    using (o)
+                    {
+                        if (o["PercentDiskTime"] != null)
+                            return Convert.ToDouble(o["PercentDiskTime"]);
+                    }
+                }
                 return -1;
             }
+
+            // Prime formatted counters, wait briefly asynchronously, then take the live sample.
+            ReadFormattedCpu();
+            ReadDisk();
+            await Task.Delay(300, ct);
+            var c = ReadFormattedCpu();
+            if (c >= 0) cpu = c;
             var d = ReadDisk();
             if (d >= 0) diskActive = Math.Min(100.0, d);
 
-            // Network: formatted BytesTotalPerSec, summed across interfaces (already a rate).
+            // RAM (KB → bytes)
+            using (var q = new System.Management.ManagementObjectSearcher(scope,
+                new System.Management.ObjectQuery("SELECT FreePhysicalMemory, TotalVisibleMemorySize FROM Win32_OperatingSystem")))
+            using (var results = q.Get())
+            {
+                foreach (System.Management.ManagementObject o in results)
+                {
+                    using (o)
+                    {
+                        ramAvail = Convert.ToInt64(o["FreePhysicalMemory"]) * 1024;
+                        ramTotal = Convert.ToInt64(o["TotalVisibleMemorySize"]) * 1024;
+                        break;
+                    }
+                }
+            }
+
+            // Network: formatted BytesTotalPerSec, summed across interfaces.
             using (var q = new System.Management.ManagementObjectSearcher(scope,
                 new System.Management.ObjectQuery(
                     "SELECT BytesTotalPerSec FROM Win32_PerfFormattedData_Tcpip_NetworkInterface")))
+            using (var results = q.Get())
             {
                 double totalBytes = 0; bool any = false;
-                foreach (System.Management.ManagementObject o in q.Get())
-                    if (o["BytesTotalPerSec"] != null) { totalBytes += Convert.ToDouble(o["BytesTotalPerSec"]); any = true; }
+                foreach (System.Management.ManagementObject o in results)
+                {
+                    using (o)
+                    {
+                        if (o["BytesTotalPerSec"] != null) { totalBytes += Convert.ToDouble(o["BytesTotalPerSec"]); any = true; }
+                    }
+                }
                 if (any) netKbps = totalBytes / 1024.0;
             }
         }
+        catch (OperationCanceledException) { throw; }
         catch { /* non-fatal */ }
         return (cpu, ramAvail, ramTotal, diskActive, netKbps);
     }
 
     // Linux live metrics including disk activity and network throughput
-    private (double? cpu, long ramUsedMb, long ramTotalMb, double? diskActive, double? netKbps) LinuxLiveMetrics()
+    private async Task<(double? cpu, long ramUsedMb, long ramTotalMb, double? diskActive, double? netKbps)> LinuxLiveMetricsAsync(CancellationToken ct)
     {
         double? cpu = null, diskActive = null, netKbps = null;
         long ramUsedMb = 0, ramTotalMb = 0;
@@ -379,17 +440,15 @@ public class AgentWorker : BackgroundService
                 ramUsedMb  = (total - avail) / 1024;
             }
 
-            cpu = SampleLinuxCpu();
-            netKbps = SampleLinuxNet();
-            // Disk activity on Linux requires parsing /proc/diskstats deltas; left null
-            // for now (the GUI shows "—"). Could be added if Linux agents need it.
+            cpu = await SampleLinuxCpuAsync(ct);
+            netKbps = await SampleLinuxNetAsync(ct);
         }
+        catch (OperationCanceledException) { throw; }
         catch { /* non-fatal */ }
         return (cpu, ramUsedMb, ramTotalMb, diskActive, netKbps);
     }
 
-    // Sample network throughput from /proc/net/dev over a short interval (KB/s)
-    private static double? SampleLinuxNet()
+    private static async Task<double?> SampleLinuxNetAsync(CancellationToken ct)
     {
         try
         {
@@ -405,19 +464,20 @@ public class AgentWorker : BackgroundService
                     var parts = line[(idx + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
                     if (parts.Length >= 9)
                     {
-                        long.TryParse(parts[0], out var rx);  // bytes received
-                        long.TryParse(parts[8], out var tx);  // bytes transmitted
+                        long.TryParse(parts[0], out var rx);
+                        long.TryParse(parts[8], out var tx);
                         total += rx + tx;
                     }
                 }
                 return total;
             }
             var b1 = Read();
-            System.Threading.Thread.Sleep(200);
+            await Task.Delay(200, ct);
             var b2 = Read();
-            var bytesPerSec = (b2 - b1) * 5.0; // 200ms → ×5 for per-second
-            return bytesPerSec / 1024.0;       // KB/s
+            var delta = Math.Max(0L, b2 - b1);
+            return (delta * 5.0) / 1024.0;
         }
+        catch (OperationCanceledException) { throw; }
         catch { return null; }
     }
 
@@ -427,18 +487,19 @@ public class AgentWorker : BackgroundService
         return long.TryParse(digits, out var v) ? v : 0;
     }
 
-    private static double? SampleLinuxCpu()
+    private static async Task<double?> SampleLinuxCpuAsync(CancellationToken ct)
     {
         try
         {
             var (idle1, total1) = ReadProcStat();
-            System.Threading.Thread.Sleep(200);
+            await Task.Delay(200, ct);
             var (idle2, total2) = ReadProcStat();
             var idleDelta = idle2 - idle1;
             var totalDelta = total2 - total1;
             if (totalDelta <= 0) return null;
             return Math.Round(100.0 * (1.0 - (double)idleDelta / totalDelta), 1);
         }
+        catch (OperationCanceledException) { throw; }
         catch { return null; }
     }
 
@@ -459,7 +520,7 @@ public class AgentWorker : BackgroundService
     {
         _log.LogInformation("Agent starting — {Machine} | {Mac} | {Platform}", _machineName, _macAddress, _platform);
 
-        var token = await ResolveTokenAsync(ct);
+        var (token, localUrl) = await ResolveConfigAsync(ct);
         if (token == null)
         {
             _log.LogWarning("No JWT token found. Set PM_JwtToken env var or place appsettings.local.json");
@@ -476,13 +537,33 @@ public class AgentWorker : BackgroundService
         }
 
         _log.LogInformation("Institution ID: {Inst}", _institutionId);
-        _discovery.StartBroadcasting(_machineName, _macAddress, _platform, _institutionId);
-        BuildHub(token);
-        await ConnectAsync(ct);
 
+        // Start peripheral monitoring BEFORE connecting so events while offline at boot
+        // are still captured and persisted to the durable outbox.
         _monitor.DeviceChanged += OnDeviceChanged;
         await _monitor.StartAsync(ct);
+
+        _discovery.StartBroadcasting(_machineName, _macAddress, _platform, _institutionId);
+        BuildHub(token, localUrl);
+        await ConnectAsync(ct);
         await HeartbeatLoopAsync(ct);
+    }
+
+    private async Task SendHeartbeatOnceAsync(CancellationToken ct)
+    {
+        if (_hub?.State != HubConnectionState.Connected) return;
+        var snap = await _monitor.GetSnapshotAsync();
+        var loggedInUser = GetLoggedInUser();
+        var (cpu, cores, ramMb, disk) = GetHardwareInfo();
+        var (cpuPct, ramPct, diskPct, ramUsedMb, diskActive, netKbps) = await GetLiveMetricsAsync(ct);
+        _log.LogInformation("Heartbeat — {N} devices, User={User}, CPU%={Cpu} RAM%={Ram} Disk%={Disk} Net={Net}KB/s",
+            snap.Count, loggedInUser ?? "none", cpuPct?.ToString() ?? "?", ramPct?.ToString() ?? "?",
+            diskActive?.ToString() ?? "?", netKbps?.ToString("F0") ?? "?");
+        await _hub.SendAsync("AgentHeartbeat",
+            new HeartbeatPayload(_machineName, _macAddress, _institutionId, _platform.ToString(),
+                DateTime.UtcNow, snap.Count, loggedInUser, cpu, cores, ramMb, disk,
+                cpuPct, ramPct, diskPct, ramUsedMb, diskActive, netKbps), ct);
+        await FlushPendingEventsAsync();
     }
 
     private async Task HeartbeatLoopAsync(CancellationToken ct)
@@ -493,21 +574,17 @@ public class AgentWorker : BackgroundService
             {
                 if (_hub?.State == HubConnectionState.Connected)
                 {
-                    var snap = await _monitor.GetSnapshotAsync();
-                    var loggedInUser = GetLoggedInUser();
-                    var (cpu, cores, ramMb, disk) = GetHardwareInfo();
-                    var (cpuPct, ramPct, diskPct, ramUsedMb, diskActive, netKbps) = GetLiveMetrics();
-                    _log.LogInformation("Heartbeat — {N} devices, User={User}, CPU%={Cpu} RAM%={Ram} Disk%={Disk} Net={Net}KB/s",
-                        snap.Count, loggedInUser ?? "none", cpuPct?.ToString() ?? "?", ramPct?.ToString() ?? "?",
-                        diskActive?.ToString() ?? "?", netKbps?.ToString("F0") ?? "?");
-                    await _hub.SendAsync("AgentHeartbeat",
-                        new HeartbeatPayload(_machineName, _macAddress, _institutionId, _platform.ToString(),
-                            DateTime.UtcNow, snap.Count, loggedInUser, cpu, cores, ramMb, disk,
-                            cpuPct, ramPct, diskPct, ramUsedMb, diskActive, netKbps), ct);
-                    await FlushPendingEventsAsync();
+                    await SendHeartbeatOnceAsync(ct);
                 }
                 else if (_hub?.State == HubConnectionState.Disconnected)
-                    try { await _hub.StartAsync(ct); } catch { }
+                {
+                    try
+                    {
+                        await _hub.StartAsync(ct);
+                        await SendHeartbeatOnceAsync(ct);
+                    }
+                    catch { }
+                }
             }
             catch (Exception ex) when (ex is not OperationCanceledException) { _log.LogWarning(ex, "Heartbeat error"); }
             await Task.Delay(TimeSpan.FromSeconds(10), ct);
@@ -579,13 +656,13 @@ public class AgentWorker : BackgroundService
         }
     }
 
-    private async Task<string?> ResolveTokenAsync(CancellationToken ct)
+    private async Task<(string? Token, string? SignalRUrl)> ResolveConfigAsync(CancellationToken ct)
     {
         var env = Environment.GetEnvironmentVariable("PM_JwtToken");
-        if (!string.IsNullOrEmpty(env)) { _log.LogInformation("Token: environment"); return env; }
+        if (!string.IsNullOrEmpty(env)) { _log.LogInformation("Token: environment"); return (env, null); }
 
         var cfg = _config["JwtToken"];
-        if (!string.IsNullOrEmpty(cfg)) { _log.LogInformation("Token: config"); return cfg; }
+        if (!string.IsNullOrEmpty(cfg)) { _log.LogInformation("Token: config"); return (cfg, null); }
 
         _log.LogInformation("Waiting for appsettings.local.json (5 min)...");
         var deadline = DateTime.UtcNow.AddMinutes(5);
@@ -596,14 +673,16 @@ public class AgentWorker : BackgroundService
             {
                 try
                 {
-                    var d = JsonSerializer.Deserialize<Dictionary<string, string>>(await File.ReadAllTextAsync(path, ct));
-                    if (d?.TryGetValue("JwtToken", out var t) == true && !string.IsNullOrEmpty(t)) return t;
+                    var node = JsonNode.Parse(await File.ReadAllTextAsync(path, ct)) as JsonObject;
+                    var t = node?["JwtToken"]?.GetValue<string>();
+                    var u = node?["SignalRUrl"]?.GetValue<string>();
+                    if (!string.IsNullOrEmpty(t)) return (t, u);
                 }
                 catch { }
             }
             await Task.Delay(3000, ct);
         }
-        return null;
+        return (null, null);
     }
 
     private static Guid ExtractInstitutionId(string jwt)
@@ -617,9 +696,10 @@ public class AgentWorker : BackgroundService
         catch { return Guid.Empty; }
     }
 
-    private void BuildHub(string token)
+    private void BuildHub(string token, string? localUrl = null)
     {
-        var url = _config["SignalRUrl"] ?? Environment.GetEnvironmentVariable("PM_SignalRUrl") ?? "http://localhost:5000/monitor";
+        var url = !string.IsNullOrWhiteSpace(localUrl) ? localUrl
+                : _config["SignalRUrl"] ?? Environment.GetEnvironmentVariable("PM_SignalRUrl") ?? "http://localhost:5000/monitor";
         _log.LogInformation("Hub URL: {Url}", url);
         _hub = new HubConnectionBuilder()
             .WithUrl(url, o =>
@@ -630,13 +710,15 @@ public class AgentWorker : BackgroundService
             })
             .WithAutomaticReconnect(new[] { TimeSpan.Zero, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30) })
             .Build();
-        // Allow large inbound messages: PushFile delivers file bytes as Base64 inside a
-        // hub message (server caps files at 50 MB → ~67 MB Base64). The client default
-        // receive limit is small, so raise it to 72 MB to match the server.
         _hub.ServerTimeout = TimeSpan.FromSeconds(120);
         try { _hub.HandshakeTimeout = TimeSpan.FromSeconds(30); } catch { }
         _hub.Closed      += ex => { _log.LogWarning("Hub closed: {M}", ex?.Message); return Task.CompletedTask; };
-        _hub.Reconnected += id => { _log.LogInformation("Hub reconnected: {Id}", id); return Task.CompletedTask; };
+        _hub.Reconnected += async id =>
+        {
+            _log.LogInformation("Hub reconnected: {Id} — re-registering connection immediately", id);
+            try { await SendHeartbeatOnceAsync(CancellationToken.None); }
+            catch (Exception ex) { _log.LogWarning(ex, "Immediate post-reconnect heartbeat failed"); }
+        };
 
         _hub.On<AgentCommandPayload>("ExecuteCommand", async cmd =>
         {
@@ -694,7 +776,7 @@ public class AgentWorker : BackgroundService
         _hub.On<string>("StopTunnel", sessionId =>
         {
             _log.LogInformation("Stopping remote desktop tunnel {Session}", sessionId);
-            _tunnel.Stop();
+            _tunnel.Stop(sessionId);
         });
 
         _hub.On<string, byte[]>("TunnelData", async (sessionId, data) =>
@@ -716,8 +798,13 @@ public class AgentWorker : BackgroundService
     {
         _monitor.DeviceChanged -= OnDeviceChanged;
         _monitor.Stop();
+        _tunnel.Stop();
         _appControl.Dispose();   // tears down the process watcher cleanly
-        if (_hub?.State == HubConnectionState.Connected) await _hub.StopAsync(ct);
+        if (_hub != null)
+        {
+            try { await _hub.StopAsync(ct); } catch { }
+            try { await _hub.DisposeAsync(); } catch { }
+        }
         _log.LogInformation("Agent stopped");
         await base.StopAsync(ct);
     }
@@ -725,9 +812,17 @@ public class AgentWorker : BackgroundService
 
 internal static class NetHelpers
 {
-    public static string GetMac() =>
-        System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
-            .FirstOrDefault(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up &&
-                                 n.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Loopback)
-            ?.GetPhysicalAddress().ToString() ?? "UNKNOWN";
+    public static string GetMac()
+    {
+        foreach (var n in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (n.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up ||
+                n.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback)
+                continue;
+            var addr = n.GetPhysicalAddress().ToString();
+            if (!string.IsNullOrWhiteSpace(addr))
+                return addr;
+        }
+        return "UNKNOWN";
+    }
 }

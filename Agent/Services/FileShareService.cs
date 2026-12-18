@@ -5,13 +5,10 @@ namespace PeripheralMonitor.Agent.Services;
 /// <summary>
 /// Manages a fixed "shared" folder used for file push/pull from the dashboard.
 /// Windows: C:\Users\Public\Documents\PeripheralMonitorShared
-///          (visible to every local user via "Public Documents" in File Explorer)
-/// Linux:   /var/lib/peripheral-monitor/shared
-///          (a symlink "PeripheralMonitorShared" is created in each real user's
-///           home directory pointing here, so it shows up in their file manager)
+/// Linux:   /var/lib/peripheralmonitor/shared (inside systemd StateDirectory=peripheralmonitor)
 ///
-/// All operations validate that the resulting path stays inside this folder —
-/// filenames must not contain path separators or ".." segments.
+/// All operations validate filename safety, canonical path containment, and reject
+/// symlinks / NTFS junctions / reparse points to prevent privilege escalation.
 /// </summary>
 public class FileShareService
 {
@@ -19,21 +16,35 @@ public class FileShareService
     public string SharedFolder { get; }
 
     private const long MaxFileSizeBytes = 50 * 1024 * 1024; // 50 MB
+    private const long MaxBase64Length  = ((MaxFileSizeBytes + 2) / 3) * 4 + 4;
 
-    public FileShareService(ILogger<FileShareService> log)
+    private static readonly HashSet<string> ReservedWindowsNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+
+    public FileShareService(ILogger<FileShareService> log) : this(log, null) { }
+
+    public FileShareService(ILogger<FileShareService> log, string? customSharedFolder)
     {
         _log = log;
-        SharedFolder = OperatingSystem.IsWindows()
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDocuments), "PeripheralMonitorShared")
-            : "/var/lib/peripheral-monitor/shared";
+        SharedFolder = !string.IsNullOrWhiteSpace(customSharedFolder)
+            ? customSharedFolder
+            : OperatingSystem.IsWindows()
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDocuments), "PeripheralMonitorShared")
+                : "/var/lib/peripheralmonitor/shared";
 
         try
         {
+            if (Directory.Exists(SharedFolder) && IsReparsePoint(SharedFolder))
+            {
+                _log.LogError("Refusing to use shared folder {Path} because it is a symlink/junction.", SharedFolder);
+                return;
+            }
             Directory.CreateDirectory(SharedFolder);
             _log.LogInformation("Shared folder ready: {Path}", SharedFolder);
-
-            if (!OperatingSystem.IsWindows())
-                LinkIntoUserHomes();
         }
         catch (Exception ex)
         {
@@ -41,39 +52,20 @@ public class FileShareService
         }
     }
 
-    /// <summary>On Linux, symlink the shared folder into every real user's home directory for visibility.</summary>
-    private void LinkIntoUserHomes()
+    private static bool IsReparsePoint(string path)
     {
         try
         {
-            const string passwd = "/etc/passwd";
-            if (!File.Exists(passwd)) return;
-
-            foreach (var line in File.ReadAllLines(passwd))
-            {
-                var parts = line.Split(':');
-                if (parts.Length < 7) continue;
-
-                var uid  = int.TryParse(parts[2], out var u) ? u : -1;
-                var home = parts[5];
-                if (uid < 1000 || string.IsNullOrEmpty(home) || !Directory.Exists(home)) continue; // skip system accounts
-
-                var link = Path.Combine(home, "PeripheralMonitorShared");
-                if (Directory.Exists(link) || File.Exists(link)) continue;
-
-                try
-                {
-                    // symlink: target <- link
-                    System.IO.File.CreateSymbolicLink(link, SharedFolder);
-                    _log.LogInformation("Linked shared folder into {Home}", home);
-                }
-                catch (Exception ex) { _log.LogDebug(ex, "Could not symlink into {Home}", home); }
-            }
+            var attrs = File.GetAttributes(path);
+            return (attrs & FileAttributes.ReparsePoint) != 0;
         }
-        catch (Exception ex) { _log.LogDebug(ex, "LinkIntoUserHomes failed"); }
+        catch { return false; }
     }
 
-    /// <summary>Validates a filename is safe (no path traversal, no directory separators) and resolves it to a full path inside the shared folder.</summary>
+    /// <summary>
+    /// Validates a filename is strictly a single safe filename (no separators, drive qualifiers,
+    /// NTFS ADS ':', reserved Windows device names, or symlinks/junctions) inside SharedFolder.
+    /// </summary>
     public bool TryResolvePath(string fileName, out string fullPath, out string? error)
     {
         fullPath = "";
@@ -83,14 +75,52 @@ public class FileShareService
             return false;
         }
 
-        if (fileName.Contains('/') || fileName.Contains('\\') ||
-            fileName.Contains("..") || Path.IsPathRooted(fileName))
+        if (fileName is "." or ".." ||
+            fileName.Length > 255 ||
+            fileName.Contains('/') || fileName.Contains('\\') ||
+            fileName.Contains(':') ||
+            fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            fileName.Any(char.IsControl) ||
+            Path.IsPathRooted(fileName) ||
+            Path.GetFileName(fileName) != fileName)
         {
-            error = "File name must not contain path separators";
+            error = "Invalid file name";
             return false;
         }
 
-        fullPath = Path.Combine(SharedFolder, fileName);
+        var baseName = Path.GetFileNameWithoutExtension(fileName);
+        if (ReservedWindowsNames.Contains(fileName) || ReservedWindowsNames.Contains(baseName))
+        {
+            error = "Reserved file name is not allowed";
+            return false;
+        }
+
+        var rootFull = Path.GetFullPath(SharedFolder);
+        if (Directory.Exists(rootFull) && IsReparsePoint(rootFull))
+        {
+            error = "Shared folder is a symlink or junction — access refused";
+            return false;
+        }
+
+        var rootWithSep = rootFull.EndsWith(Path.DirectorySeparatorChar)
+            ? rootFull
+            : rootFull + Path.DirectorySeparatorChar;
+
+        var candidate = Path.GetFullPath(Path.Combine(rootFull, fileName));
+        var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!candidate.StartsWith(rootWithSep, cmp))
+        {
+            error = "Resolved path escapes shared folder";
+            return false;
+        }
+
+        if ((File.Exists(candidate) || Directory.Exists(candidate)) && IsReparsePoint(candidate))
+        {
+            error = "Symlinks are not allowed in the shared folder";
+            return false;
+        }
+
+        fullPath = candidate;
         error = null;
         return true;
     }
@@ -100,11 +130,18 @@ public class FileShareService
         if (!TryResolvePath(req.FileName, out var path, out var err))
             return new AgentCommandResult(req.CommandId, false, err);
 
+        if (string.IsNullOrEmpty(req.Base64Content) || req.Base64Content.Length > MaxBase64Length)
+            return new AgentCommandResult(req.CommandId, false, $"File exceeds {MaxFileSizeBytes / (1024 * 1024)}MB limit");
+
         try
         {
             var bytes = Convert.FromBase64String(req.Base64Content);
             if (bytes.LongLength > MaxFileSizeBytes)
                 return new AgentCommandResult(req.CommandId, false, $"File exceeds {MaxFileSizeBytes / (1024 * 1024)}MB limit");
+
+            Directory.CreateDirectory(SharedFolder);
+            if (IsReparsePoint(SharedFolder) || (File.Exists(path) && IsReparsePoint(path)))
+                return new AgentCommandResult(req.CommandId, false, "Symlink/junction detected — write refused");
 
             await File.WriteAllBytesAsync(path, bytes);
             _log.LogInformation("Received file via push: {Path} ({Size} bytes)", path, bytes.LongLength);
@@ -130,6 +167,8 @@ public class FileShareService
         {
             if (!File.Exists(path))
                 return new FilePullResult(req.CommandId, false, "File not found", null, null);
+            if (IsReparsePoint(path))
+                return new FilePullResult(req.CommandId, false, "Symlinks are not allowed", null, null);
 
             var info = new FileInfo(path);
             if (info.Length > MaxFileSizeBytes)
@@ -155,6 +194,8 @@ public class FileShareService
         {
             if (!File.Exists(path))
                 return new FileDeleteResult(req.CommandId, false, "File not found");
+            if (IsReparsePoint(path))
+                return new FileDeleteResult(req.CommandId, false, "Symlinks are not allowed");
 
             File.Delete(path);
             _log.LogInformation("Deleted shared file: {Path}", path);
@@ -171,7 +212,11 @@ public class FileShareService
     {
         try
         {
+            if (Directory.Exists(SharedFolder) && IsReparsePoint(SharedFolder))
+                return new SharedFolderListing(commandId, false, "Shared folder is a symlink/junction", SharedFolder, null);
+
             var files = new DirectoryInfo(SharedFolder).GetFiles()
+                .Where(f => (f.Attributes & FileAttributes.ReparsePoint) == 0)
                 .Select(f => new SharedFileInfo(f.Name, f.Length, f.LastWriteTimeUtc))
                 .OrderByDescending(f => f.ModifiedAt)
                 .ToList();

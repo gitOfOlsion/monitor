@@ -9,22 +9,27 @@ public sealed class LinuxDeviceMonitor : IDeviceMonitor
 {
     private readonly ILogger<LinuxDeviceMonitor> _log;
     private readonly CancellationTokenSource _cts = new();
-    private readonly ConcurrentDictionary<string, DeviceInfo> _snap = new();
+    // Keep /sys/bus snapshot separate from /dev watcher nodes so reconciliation
+    // never fires phantom Disconnected events for /dev/* entries.
+    private readonly ConcurrentDictionary<string, DeviceInfo> _sysSnap = new();
+    private readonly ConcurrentDictionary<string, DeviceInfo> _devSnap = new();
     private readonly ConcurrentDictionary<string, DateTime> _dedup = new();
     private FileSystemWatcher? _watcher;
+    private int _disposed;
 
     public event Func<string, DeviceInfo, Task>? DeviceChanged;
     public LinuxDeviceMonitor(ILogger<LinuxDeviceMonitor> log) => _log = log;
 
-    public async Task StartAsync(CancellationToken ct = default)
+    public Task StartAsync(CancellationToken ct = default)
     {
-        foreach (var kv in SysBus()) _snap[kv.Key] = kv.Value;
-        _log.LogInformation("Linux monitor: {N} devices", _snap.Count);
+        foreach (var kv in SysBus()) _sysSnap[kv.Key] = kv.Value;
+        _log.LogInformation("Linux monitor: {N} devices", _sysSnap.Count);
         StartDevWatcher(); StartPoller(); StartUdevPipe();
+        return Task.CompletedTask;
     }
 
     public Task<IReadOnlyList<DeviceInfo>> GetSnapshotAsync()
-        => Task.FromResult<IReadOnlyList<DeviceInfo>>(_snap.Values.ToList());
+        => Task.FromResult<IReadOnlyList<DeviceInfo>>(_sysSnap.Values.ToList());
 
     private void StartDevWatcher()
     {
@@ -40,7 +45,7 @@ public sealed class LinuxDeviceMonitor : IDeviceMonitor
     private async Task OnDev(string action, string path)
     {
         var dev = ClassifyDev(path); if (dev == null) return;
-        if (action == "Connected") _snap[dev.DeviceId] = dev; else _snap.TryRemove(dev.DeviceId, out _);
+        if (action == "Connected") _devSnap[dev.DeviceId] = dev; else _devSnap.TryRemove(dev.DeviceId, out _);
         await FireAsync(action, dev);
     }
 
@@ -48,7 +53,7 @@ public sealed class LinuxDeviceMonitor : IDeviceMonitor
     {
         while (!_cts.Token.IsCancellationRequested)
         {
-            try { await Task.Delay(15_000, _cts.Token); await ReconcileAsync(); }
+            try { await Task.Delay(15_000, _cts.Token); await ReconcileAsync(); PruneDedup(); }
             catch (OperationCanceledException) { break; }
             catch (Exception ex) { _log.LogWarning(ex, "Poller error"); }
         }
@@ -57,8 +62,16 @@ public sealed class LinuxDeviceMonitor : IDeviceMonitor
     private async Task ReconcileAsync()
     {
         var cur = SysBus();
-        foreach (var id in cur.Keys.Except(_snap.Keys)) { _snap[id] = cur[id]; await FireAsync("Connected",    cur[id]); }
-        foreach (var id in _snap.Keys.Except(cur.Keys)) { var d = _snap[id]; _snap.TryRemove(id, out _); await FireAsync("Disconnected", d); }
+        foreach (var id in cur.Keys.Except(_sysSnap.Keys))
+        {
+            _sysSnap[id] = cur[id];
+            await FireAsync("Connected", cur[id]);
+        }
+        foreach (var id in _sysSnap.Keys.Except(cur.Keys).ToList())
+        {
+            if (_sysSnap.TryRemove(id, out var d))
+                await FireAsync("Disconnected", d);
+        }
     }
 
     private Dictionary<string, DeviceInfo> SysBus()
@@ -67,11 +80,15 @@ public sealed class LinuxDeviceMonitor : IDeviceMonitor
         foreach (var (path, cat) in new[] { ("/sys/bus/usb/devices","USB Device"), ("/sys/bus/hid/devices","HID Device"), ("/sys/bus/input/devices","Input Device"), ("/sys/bus/bluetooth/devices","Bluetooth") })
         {
             if (!Directory.Exists(path)) continue;
-            try { foreach (var dir in Directory.GetDirectories(path))
+            try
             {
-                var id = Path.GetFileName(dir);
-                r[id]  = new DeviceInfo(id, Attr(dir,"product") ?? Attr(dir,"name") ?? id, DetectCat(dir, id, cat), "OK");
-            } } catch { }
+                foreach (var dir in Directory.GetDirectories(path))
+                {
+                    var id = Path.GetFileName(dir);
+                    r[id]  = new DeviceInfo(id, Attr(dir,"product") ?? Attr(dir,"name") ?? id, DetectCat(dir, id, cat), "OK");
+                }
+            }
+            catch { }
         }
         return r;
     }
@@ -82,19 +99,50 @@ public sealed class LinuxDeviceMonitor : IDeviceMonitor
         if (!File.Exists(p)) return;
         _ = Task.Run(async () =>
         {
-            try
+            while (!_cts.Token.IsCancellationRequested)
             {
-                using var r = new StreamReader(p);
-                while (!_cts.Token.IsCancellationRequested)
+                try
                 {
-                    var line = await r.ReadLineAsync(_cts.Token);
-                    if (string.IsNullOrWhiteSpace(line)) continue;
-                    var parts = line.Split('|'); if (parts.Length < 4) continue;
-                    var action = parts[0] == "add" ? "Connected" : "Disconnected";
-                    await FireAsync(action, new DeviceInfo(parts[1], Uri.UnescapeDataString(parts[3].Replace("+", " ")), MapSub(parts[2]), "OK"));
+                    // Open ReadWrite when possible (FIFO stays open across writer closes); fall back to Read.
+                    FileStream fs;
+                    try { fs = new FileStream(p, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite); }
+                    catch { fs = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite); }
+
+                    using (fs)
+                    using (var r = new StreamReader(fs))
+                    {
+                        while (!_cts.Token.IsCancellationRequested)
+                        {
+                            var line = await r.ReadLineAsync(_cts.Token);
+                            if (line == null)
+                            {
+                                // EOF reached (e.g. regular file or writer closed) — wait before retrying to avoid 100% CPU spin.
+                                await Task.Delay(500, _cts.Token);
+                                break;
+                            }
+                            if (string.IsNullOrWhiteSpace(line)) continue;
+                            try
+                            {
+                                var parts = line.Split('|');
+                                if (parts.Length < 4) continue;
+                                var action = parts[0] == "add" ? "Connected" : "Disconnected";
+                                string friendly;
+                                try { friendly = Uri.UnescapeDataString(parts[3].Replace("+", " ")); }
+                                catch (UriFormatException) { friendly = parts[3]; }
+                                await FireAsync(action, new DeviceInfo(parts[1], friendly, MapSub(parts[2]), "OK"));
+                            }
+                            catch (Exception ex) { _log.LogDebug(ex, "Skipping malformed udev line"); }
+                        }
+                    }
+                }
+                catch (OperationCanceledException) { break; }
+                catch (Exception ex)
+                {
+                    _log.LogDebug(ex, "udev pipe read error; retrying in 2s");
+                    try { await Task.Delay(2000, _cts.Token); }
+                    catch (OperationCanceledException) { break; }
                 }
             }
-            catch { }
         });
     }
 
@@ -141,6 +189,24 @@ public sealed class LinuxDeviceMonitor : IDeviceMonitor
         try { if (DeviceChanged != null) await DeviceChanged(action, dev); } catch (Exception ex) { _log.LogWarning(ex, "DeviceChanged error"); }
     }
 
-    public void Stop() => _cts.Cancel();
-    public void Dispose() { Stop(); _watcher?.Dispose(); _cts.Dispose(); }
+    private void PruneDedup()
+    {
+        var cutoff = DateTime.UtcNow.AddSeconds(-30);
+        foreach (var kv in _dedup)
+            if (kv.Value < cutoff) _dedup.TryRemove(kv.Key, out _);
+    }
+
+    public void Stop()
+    {
+        try { if (Volatile.Read(ref _disposed) == 0) _cts.Cancel(); } catch { }
+        try { if (_watcher != null) _watcher.EnableRaisingEvents = false; } catch { }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        Stop();
+        try { _watcher?.Dispose(); } catch { }
+        try { _cts.Dispose(); } catch { }
+    }
 }

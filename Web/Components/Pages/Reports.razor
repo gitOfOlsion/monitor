@@ -165,9 +165,14 @@
         // institution, they shouldn't be here (the nav link is hidden, but guard direct nav too).
         if (!_isSuperAdmin)
         {
-            var mine = await Api.GetMyFeaturesAsync();
-            var on = mine?.FirstOrDefault(f => f.Key == "reports")?.Effective ?? false;
-            if (!on) { Nav.NavigateTo("/", replace: true); return; }
+            bool on = false;
+            try
+            {
+                var mine = await Api.GetMyFeaturesAsync();
+                on = mine?.FirstOrDefault(f => f.Key == "reports")?.Effective ?? false;
+            }
+            catch { on = false; }
+            if (!on) { Nav.NavigateTo("/dashboard", replace: true); return; }
         }
 
         if (_isSuperAdmin) _institutions = await Api.GetInstitutionsAsync() ?? [];

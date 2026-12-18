@@ -1,5 +1,6 @@
 using PeripheralMonitor.Web.Services;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.HttpOverrides;
 using Serilog;
 using Serilog.Events;
@@ -29,9 +30,18 @@ try
         o.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
         // Only Caddy (on the internal Docker network) fronts this app; clear the
         // default localhost-only restriction so the forwarded headers are honoured.
-        o.KnownNetworks.Clear();
+        o.KnownIPNetworks.Clear();
         o.KnownProxies.Clear();
     });
+
+    var keyDir = builder.Configuration["DataProtection:KeyDirectory"];
+    if (!string.IsNullOrWhiteSpace(keyDir))
+    {
+        Directory.CreateDirectory(keyDir);
+        builder.Services.AddDataProtection()
+            .PersistKeysToFileSystem(new DirectoryInfo(keyDir))
+            .SetApplicationName("PeripheralMonitor.Web");
+    }
 
     builder.Services.AddAuthentication("Cookies")
         .AddCookie("Cookies", o =>

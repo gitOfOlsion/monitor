@@ -1,6 +1,7 @@
 using System.Formats.Tar;
 using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
 using PeripheralMonitor.Shared.Models;
 using PeripheralMonitor.Shared.Security;
 
@@ -92,12 +93,11 @@ public class AgentPackageService
         var installSh = Lf(await File.ReadAllTextAsync(LinuxInstallPath, ct));
         await WriteTextEntry(tar, "install.sh", installSh, Mode755, ct);
 
-        var settings = $$"""
-            {
-              "SignalRUrl": "{{serverUrl.TrimEnd('/')}}/monitor",
-              "JwtToken": "{{ProvisionToken(institutionId)}}"
-            }
-            """;
+        var settings = JsonSerializer.Serialize(new
+        {
+            SignalRUrl = $"{serverUrl.TrimEnd('/')}/monitor",
+            JwtToken   = ProvisionToken(institutionId)
+        }, new JsonSerializerOptions { WriteIndented = true });
         await WriteTextEntry(tar, "appsettings.local.json", settings, Mode600, ct);
     }
 
@@ -127,9 +127,10 @@ public class AgentPackageService
         using var ms  = new MemoryStream();
         using var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true);
 
-        // 1. Add all agent binary files
+        // 1. Add all agent binary files (excluding .pdb debug symbols)
         foreach (var file in Directory.GetFiles(platformDir, "*", SearchOption.AllDirectories))
         {
+            if (file.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase)) continue;
             var relativePath = Path.GetRelativePath(platformDir, file);
             var entry        = zip.CreateEntry(relativePath, CompressionLevel.Optimal);
 
@@ -139,12 +140,11 @@ public class AgentPackageService
         }
 
         // 2. Add appsettings.local.json with pre-filled JWT token
-        var settingsJson = $$"""
-            {
-              "SignalRUrl": "{{serverUrl}}/monitor",
-              "JwtToken": "{{token}}"
-            }
-            """;
+        var settingsJson = JsonSerializer.Serialize(new
+        {
+            SignalRUrl = $"{serverUrl.TrimEnd('/')}/monitor",
+            JwtToken   = token
+        }, new JsonSerializerOptions { WriteIndented = true });
         var settingsEntry = zip.CreateEntry("appsettings.local.json", CompressionLevel.Optimal);
         using (var sw = new StreamWriter(settingsEntry.Open()))
             sw.Write(settingsJson);

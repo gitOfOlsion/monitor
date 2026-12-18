@@ -148,6 +148,7 @@ else
     private List<DeviceChangedPayload> _events = [];
     private string _groupBy = "kind";
     private bool _loading = true;
+    private bool _disposed;
     private TimeSpan _tzOffset = TimeSpan.Zero;
     private bool _tzFetched;
     private HashSet<string> _open = new(StringComparer.OrdinalIgnoreCase);
@@ -289,12 +290,21 @@ else
 
     private void OnLive(DeviceChangedPayload p)
     {
-        _events.Insert(0, p);
-        if (_events.Count > 500) _events.RemoveAt(500);
-        foreach (var g in Grouped.Where(g => g.Events.Contains(p)))
-            _open.Add(g.Key);
-        InvokeAsync(StateHasChanged);
+        _ = InvokeAsync(() =>
+        {
+            if (_disposed) return;
+            _events.Insert(0, p);
+            if (_events.Count > 500) _events.RemoveAt(500);
+            foreach (var g in Grouped.Where(g => g.Events.Contains(p)))
+                _open.Add(g.Key);
+            StateHasChanged();
+        });
     }
 
-    public async ValueTask DisposeAsync() { Realtime.OnDeviceChanged -= OnLive; await Task.CompletedTask; }
+    public ValueTask DisposeAsync()
+    {
+        _disposed = true;
+        Realtime.OnDeviceChanged -= OnLive;
+        return ValueTask.CompletedTask;
+    }
 }

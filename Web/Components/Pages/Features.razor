@@ -243,6 +243,12 @@ else
         _features = await Api.GetFeaturesAsync(inst, agentId) ?? [];
         _loading = false;
 
+        // Reset policy editor fields first so switching targets never leaks the prior tenant's rules.
+        _cfgBlockedExt      = "";
+        _cfgBlockedNames    = "";
+        _cfgAllowedNames    = "";
+        _cfgBlockInstallers = false;
+
         // Populate the policy editor from the app-control feature's stored config (if any)
         var ac = _features.FirstOrDefault(f => f.Key == "app-install");
         if (ac?.ConfigJson is { Length: > 0 } cj)

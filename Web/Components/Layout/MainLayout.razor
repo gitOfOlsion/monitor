@@ -84,7 +84,10 @@
                             { <span class="pm-user-inst">@inst</span> }
                         </div>
                     </div>
-                    <a href="/auth/logout" class="pm-logout-btn"><Icon Name="logout" Size="16" /> Sign out</a>
+                    <form method="post" action="/auth/logout" style="margin:0">
+                        <AntiforgeryToken />
+                        <button type="submit" class="pm-logout-btn" style="width:100%"><Icon Name="logout" Size="16" /> Sign out</button>
+                    </form>
                 </div>
             </Authorized>
         </AuthorizeView>

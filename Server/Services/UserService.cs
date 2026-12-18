@@ -21,15 +21,26 @@ public class UserService
         _log     = log;
     }
 
-    /// <summary>Validate login credentials against the database.</summary>
+    /// <summary>Validate login credentials against the database (with Identity lockout enforcement).</summary>
     public async Task<ValidateLoginResponse> ValidateAsync(string userName, string password)
     {
-        var user = await _userMgr.FindByNameAsync(userName);
+        if (string.IsNullOrWhiteSpace(userName) || string.IsNullOrEmpty(password))
+            return new ValidateLoginResponse(false, null, null, null, null, null);
+
+        var user = await _userMgr.FindByNameAsync(userName.Trim());
         if (user == null)
             return new ValidateLoginResponse(false, null, null, null, null, null);
 
+        if (await _userMgr.IsLockedOutAsync(user))
+            return new ValidateLoginResponse(false, "LOCKED_OUT", null, null, null, null);
+
         if (!await _userMgr.CheckPasswordAsync(user, password))
+        {
+            await _userMgr.AccessFailedAsync(user);
             return new ValidateLoginResponse(false, null, null, null, null, null);
+        }
+
+        await _userMgr.ResetAccessFailedCountAsync(user);
 
         string? instName = null;
         if (user.InstitutionId.HasValue)
@@ -79,25 +90,30 @@ public class UserService
         string            callerRole,
         Guid?             callerInstitutionId)
     {
-        // SuperAdmin role can never be created via API
-        if (req.Role == "SuperAdmin")
+        // Canonicalize and strictly allowlist roles (SuperAdmin can never be created via API, case-insensitively)
+        string canonicalRole;
+        if (string.Equals(req.Role, "Viewer", StringComparison.OrdinalIgnoreCase))
+            canonicalRole = "Viewer";
+        else if (string.Equals(req.Role, "InstitutionAdmin", StringComparison.OrdinalIgnoreCase))
+            canonicalRole = "InstitutionAdmin";
+        else if (string.Equals(req.Role, "SuperAdmin", StringComparison.OrdinalIgnoreCase))
             return (false, "Cannot create SuperAdmin users via API");
+        else
+            return (false, "Invalid role — allowed roles are Viewer and InstitutionAdmin");
 
         // Determine the institution the new user belongs to
         Guid? targetInstitution;
         if (callerRole == "SuperAdmin")
         {
-            // SuperAdmin must specify which institution
             if (req.InstitutionId == null)
                 return (false, "InstitutionId is required");
             targetInstitution = req.InstitutionId;
         }
         else if (callerRole == "InstitutionAdmin")
         {
-            // Institution admin can only create within their own institution
+            if (callerInstitutionId == null)
+                return (false, "Insufficient privileges to create users");
             targetInstitution = callerInstitutionId;
-            if (req.Role != "Viewer" && req.Role != "InstitutionAdmin")
-                return (false, "Institution admins can only create Viewer or InstitutionAdmin users");
         }
         else
         {
@@ -110,9 +126,9 @@ public class UserService
 
         var user = new AppUser
         {
-            UserName      = req.UserName,
-            Email         = req.Email,
-            Role          = req.Role,
+            UserName      = req.UserName.Trim(),
+            Email         = req.Email.Trim(),
+            Role          = canonicalRole,
             InstitutionId = targetInstitution,
             EmailConfirmed = true
         };
@@ -121,9 +137,14 @@ public class UserService
         if (!result.Succeeded)
             return (false, string.Join("; ", result.Errors.Select(e => e.Description)));
 
-        await _userMgr.AddToRoleAsync(user, req.Role);
+        var roleRes = await _userMgr.AddToRoleAsync(user, canonicalRole);
+        if (!roleRes.Succeeded)
+        {
+            await _userMgr.DeleteAsync(user);
+            return (false, string.Join("; ", roleRes.Errors.Select(e => e.Description)));
+        }
         _log.LogInformation("User created: {User} ({Role}) in institution {Inst}",
-            req.UserName, req.Role, targetInstitution);
+            user.UserName, canonicalRole, targetInstitution);
         return (true, null);
     }
 

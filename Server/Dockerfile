@@ -15,7 +15,6 @@ RUN dotnet restore Agent/PeripheralMonitor.Agent.csproj
 FROM restore AS build-server
 COPY Shared/ Shared/
 COPY Server/ Server/
-COPY Agent/  Agent/
 RUN dotnet publish Server/PeripheralMonitor.Server.csproj \
     -c Release -o /app/publish
 
@@ -30,6 +29,7 @@ RUN dotnet publish Agent/PeripheralMonitor.Agent.csproj \
     -c Release -r win-x64 --self-contained true \
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
     -p:EnableCompressionInSingleFile=true \
+    -p:DebugType=none -p:DebugSymbols=false \
     -o /agent/windows
 
 # ── Stage 4: Build agent for Linux ───────────────────────────────────
@@ -39,6 +39,8 @@ COPY Agent/  Agent/
 RUN dotnet publish Agent/PeripheralMonitor.Agent.csproj \
     -c Release -r linux-x64 --self-contained true \
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
+    -p:EnableCompressionInSingleFile=true \
+    -p:DebugType=none -p:DebugSymbols=false \
     -o /agent/linux
 
 # ── Stage 5: Runtime ──────────────────────────────────────────────────

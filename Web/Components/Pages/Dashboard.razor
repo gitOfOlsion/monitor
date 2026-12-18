@@ -97,6 +97,7 @@
     private List<DeviceChangedPayload> _events = [];
     private TimeSpan _tzOffset = TimeSpan.Zero;
     private bool _tzFetched;
+    private bool _disposed;
 
     private bool IsConnected => Realtime.State == Microsoft.AspNetCore.SignalR.Client.HubConnectionState.Connected;
 
@@ -122,6 +123,7 @@
         await Realtime.EnsureConnectedAsync(role, inst);
         Realtime.OnHeartbeat     += HandleHeartbeat;
         Realtime.OnDeviceChanged += HandleDeviceChanged;
+        Realtime.OnStateChanged  += HandleStateChanged;
 
         _agents = await Api.GetAgentsAsync() ?? [];
         var db  = await Api.GetEventsAsync(100) ?? [];
@@ -130,18 +132,31 @@
             e.FriendlyName, e.Category, e.Status, e.Timestamp)).ToList();
     }
 
+    private void HandleStateChanged()
+    {
+        _ = InvokeAsync(() => { if (!_disposed) StateHasChanged(); });
+    }
+
     private void HandleHeartbeat(HeartbeatPayload p)
     {
-        var a = _agents.FirstOrDefault(x => x.MachineName == p.MachineName);
-        if (a != null) { a.LastHeartbeat = p.Timestamp; a.DeviceCount = p.DeviceCount; a.Status = "Approved"; a.Platform = p.Platform; }
-        InvokeAsync(StateHasChanged);
+        _ = InvokeAsync(() =>
+        {
+            if (_disposed) return;
+            var a = _agents.FirstOrDefault(x => x.MachineName == p.MachineName && x.InstitutionId == p.InstitutionId);
+            if (a != null) { a.LastHeartbeat = p.Timestamp; a.DeviceCount = p.DeviceCount; a.Status = "Approved"; a.Platform = p.Platform; }
+            StateHasChanged();
+        });
     }
 
     private void HandleDeviceChanged(DeviceChangedPayload p)
     {
-        _events.Insert(0, p);
-        if (_events.Count > 200) _events.RemoveAt(200);
-        InvokeAsync(StateHasChanged);
+        _ = InvokeAsync(() =>
+        {
+            if (_disposed) return;
+            _events.Insert(0, p);
+            if (_events.Count > 200) _events.RemoveAt(200);
+            StateHasChanged();
+        });
     }
 
     private static bool IsStale(AgentDto a) => a.LastHeartbeat.HasValue && (DateTime.UtcNow - a.LastHeartbeat.Value).TotalSeconds > 30;
@@ -151,10 +166,12 @@
         return hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
+        _disposed = true;
         Realtime.OnHeartbeat     -= HandleHeartbeat;
         Realtime.OnDeviceChanged -= HandleDeviceChanged;
-        await Task.CompletedTask;
+        Realtime.OnStateChanged  -= HandleStateChanged;
+        return ValueTask.CompletedTask;
     }
 }

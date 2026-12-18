@@ -1,6 +1,7 @@
 using System.Net.Http.Json;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using PeripheralMonitor.Shared.Models;
 
@@ -20,13 +21,31 @@ public class AuthController : Controller
         _logger      = logger;
     }
 
+    private HttpRequestMessage CreateInternalRequest(HttpMethod method, string url, object? body = null)
+    {
+        var req = new HttpRequestMessage(method, url);
+        var key = _config["InternalApiKey"];
+        if (!string.IsNullOrEmpty(key))
+            req.Headers.TryAddWithoutValidation("X-Internal-Key", key);
+        var ip = HttpContext.Connection.RemoteIpAddress?.ToString();
+        if (!string.IsNullOrEmpty(ip))
+            req.Headers.TryAddWithoutValidation("X-Forwarded-For", ip);
+        if (body != null)
+            req.Content = JsonContent.Create(body);
+        return req;
+    }
+
     // POST /auth/login — validate against Server's user database
     [HttpPost("login")]
+    [ValidateAntiForgeryToken]
     public async Task<IActionResult> Login(
-        [FromForm] string  username,
-        [FromForm] string  password,
+        [FromForm] string? username,
+        [FromForm] string? password,
         [FromForm] string? returnUrl)
     {
+        if (string.IsNullOrWhiteSpace(username) || string.IsNullOrEmpty(password))
+            return Redirect("/login?showError=true");
+
         var serverUrl = _config["ServerApiUrl"] ?? "http://server:5000";
         var http = _httpFactory.CreateClient();
         http.BaseAddress = new Uri(serverUrl);
@@ -34,8 +53,9 @@ public class AuthController : Controller
         ValidateLoginResponse? result = null;
         try
         {
-            var resp = await http.PostAsJsonAsync("/api/auth/validate",
-                new ValidateLoginRequest(username, password));
+            using var req = CreateInternalRequest(HttpMethod.Post, "/api/auth/validate",
+                new ValidateLoginRequest(username.Trim(), password));
+            using var resp = await http.SendAsync(req);
             if (resp.IsSuccessStatusCode)
                 result = await resp.Content.ReadFromJsonAsync<ValidateLoginResponse>();
         }
@@ -49,12 +69,16 @@ public class AuthController : Controller
         {
             _logger.LogWarning("Failed login: {User} from {IP}",
                 username, HttpContext.Connection.RemoteIpAddress);
+            if (result?.UserId == "DEMO_EXPIRED")
+                return Redirect("/login?demoExpired=true");
+            if (result?.UserId == "LOCKED_OUT")
+                return Redirect("/login?lockedOut=true");
             return Redirect("/login?showError=true");
         }
 
         var claims = new List<Claim>
         {
-            new(ClaimTypes.Name,           result.UserName ?? username),
+            new(ClaimTypes.Name,           result.UserName ?? username.Trim()),
             new(ClaimTypes.Role,           result.Role ?? "Viewer"),
             new("user_id",                 result.UserId ?? ""),
         };
@@ -72,7 +96,9 @@ public class AuthController : Controller
         return LocalRedirect(safe);
     }
 
-    [HttpGet("logout")]
+    [HttpPost("logout")]
+    [Authorize]
+    [ValidateAntiForgeryToken]
     public async Task<IActionResult> Logout()
     {
         var user = HttpContext.User.Identity?.Name ?? "unknown";
@@ -80,15 +106,15 @@ public class AuthController : Controller
         var instRaw = HttpContext.User.FindFirstValue("institution_id");
         Guid? inst = Guid.TryParse(instRaw, out var g) ? g : null;
 
-        // Fire-and-forget audit
         try
         {
             var serverUrl = _config["ServerApiUrl"] ?? "http://server:5000";
             var http = _httpFactory.CreateClient();
             http.BaseAddress = new Uri(serverUrl);
-            await http.PostAsJsonAsync("/api/audit",
+            using var req = CreateInternalRequest(HttpMethod.Post, "/api/audit",
                 new CreateAuditRequest(user, role, inst, "auth.logout", user, null,
                     HttpContext.Connection.RemoteIpAddress?.ToString()));
+            using var _ = await http.SendAsync(req);
         }
         catch { /* best effort */ }
 

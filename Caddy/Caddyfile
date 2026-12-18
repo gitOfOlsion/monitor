@@ -25,36 +25,30 @@ monitorhubs.net {
     }
 
     # Keep machine endpoints and admin tools out of search results
-    @noindex path /api/* /monitor /monitor/* /health /seq/* /remote /remote/* /auth/*
+    @noindex path /api/* /monitor /monitor/* /health /seq /seq/* /remote /remote/* /auth/* /download/*
     header @noindex X-Robots-Tag "noindex, nofollow"
 
     # Images and icons: cache for a week. (Scripts are not versioned, so they keep the default.)
     @static path *.svg *.png *.ico *.webmanifest
     header @static Cache-Control "public, max-age=604800"
 
-    # Blazor Server dashboard (default) — everything not matched below
-    @web {
-        not path /api/* /monitor /monitor/* /health /seq/* /remote /remote/*
-    }
-    handle @web {
-        reverse_proxy web:5001 {
-            # Preserve WebSocket upgrades for Blazor Server's SignalR circuit
-            header_up Upgrade    {http.request.header.Upgrade}
-            header_up Connection {http.request.header.Connection}
-        }
-    }
-
-    # Server REST API
+    # Block direct public access to the internal Server REST API.
+    # All browser traffic goes through pm_web (including authenticated /download/* proxy).
     handle /api/* {
-        reverse_proxy server:5000
+        respond 404
     }
 
-    # SignalR hub (agents + web dashboard) — needs explicit WebSocket upgrade headers
-    handle /monitor* {
-        reverse_proxy server:5000 {
-            header_up Upgrade    {http.request.header.Upgrade}
-            header_up Connection {http.request.header.Connection}
-        }
+    # Block unauthenticated public access to Seq. Access Seq via SSH tunnel or a dedicated
+    # subdomain protected with Caddy basic_auth and Seq user authentication.
+    @seq path /seq /seq/*
+    handle @seq {
+        respond 404
+    }
+
+    # SignalR hub (agents with JWT auth) — Caddy v2 handles WebSocket upgrades automatically.
+    @monitor path /monitor /monitor/*
+    handle @monitor {
+        reverse_proxy server:5000
     }
 
     handle /health {
@@ -70,16 +64,13 @@ monitorhubs.net {
     handle_path /remote/* {
         rewrite * /guacamole{uri}
         reverse_proxy guacamole:8080 {
-            # Guacamole uses WebSockets for the remote-desktop tunnel
-            header_up Upgrade    {http.request.header.Upgrade}
-            header_up Connection {http.request.header.Connection}
+            flush_interval -1
         }
     }
 
-    # Seq log viewer
-    handle /seq/* {
-        uri strip_prefix /seq
-        reverse_proxy seq:80
+    # Blazor Server dashboard (default) — everything not matched above
+    handle {
+        reverse_proxy web:5001
     }
 
     encode zstd gzip

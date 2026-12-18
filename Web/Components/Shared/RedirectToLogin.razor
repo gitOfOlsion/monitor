@@ -1,6 +1,9 @@
 @inject NavigationManager Nav
 
 @code {
-    protected override void OnInitialized() =>
-        Nav.NavigateTo($"/login?returnUrl={Uri.EscapeDataString(Nav.Uri)}", forceLoad: true);
+    protected override void OnInitialized()
+    {
+        var relative = "/" + Nav.ToBaseRelativePath(Nav.Uri).TrimStart('/');
+        Nav.NavigateTo($"/login?returnUrl={Uri.EscapeDataString(relative)}", forceLoad: true);
+    }
 }

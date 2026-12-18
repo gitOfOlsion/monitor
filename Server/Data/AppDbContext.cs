@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
@@ -30,9 +31,9 @@ public class InstitutionEntity
     public DateTime? PurgeAt   { get; set; }          // hard-deleted after this (30 days)
 
     // RDP credentials for Guacamole remote desktop (AES-encrypted at rest)
-    public string?  RdpUsername        { get; set; }  // domain\user or user@domain
-    public string?  RdpPasswordEncrypted { get; set; }
-    public string?  RdpDomain          { get; set; }
+    [JsonIgnore] public string?  RdpUsername          { get; set; }  // domain\user or user@domain
+    [JsonIgnore] public string?  RdpPasswordEncrypted { get; set; }
+    [JsonIgnore] public string?  RdpDomain            { get; set; }
 
     public ICollection<AppUser>     Users  { get; set; } = [];
     public ICollection<AgentEntity> Agents { get; set; } = [];
@@ -62,7 +63,7 @@ public class AgentEntity
     public string    MacAddress    { get; set; } = "";
     public string    Platform      { get; set; } = "Unknown";
     public string    Status        { get; set; } = "Pending";
-    public string?   JwtToken      { get; set; }
+    [JsonIgnore] public string?   JwtToken      { get; set; }
     public int       DeviceCount   { get; set; }
     public DateTime  FirstSeen     { get; set; } = DateTime.UtcNow;
     public DateTime? LastHeartbeat { get; set; }

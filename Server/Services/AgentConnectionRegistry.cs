@@ -6,16 +6,22 @@ namespace PeripheralMonitor.Server.Services;
 /// In-memory registry of live agent SignalR connections.
 /// Maps AgentEntity.Id -> Hub ConnectionId, so the server can push commands
 /// to a specific agent. Also tracks pending request/response correlation
-/// for commands, file pulls, and folder listings (all keyed by CommandId).
+/// for commands, file pulls, and folder listings (all keyed by CommandId and
+/// bound to the target AgentId so another agent cannot spoof results).
 /// </summary>
 public class AgentConnectionRegistry
 {
+    private sealed record PendingEntry(Guid ExpectedAgentId, TaskCompletionSource<object> Tcs);
+
     private readonly ConcurrentDictionary<Guid, string> _agentToConnection = new();
     private readonly ConcurrentDictionary<string, Guid> _connectionToAgent = new();
-    private readonly ConcurrentDictionary<string, TaskCompletionSource<object>> _pending = new();
+    private readonly ConcurrentDictionary<string, PendingEntry> _pending = new();
 
     public void Register(Guid agentId, string connectionId)
     {
+        if (_agentToConnection.TryGetValue(agentId, out var prevConn) && prevConn != connectionId)
+            _connectionToAgent.TryRemove(prevConn, out _);
+
         _agentToConnection[agentId] = connectionId;
         _connectionToAgent[connectionId] = agentId;
     }
@@ -23,7 +29,11 @@ public class AgentConnectionRegistry
     public void Unregister(string connectionId)
     {
         if (_connectionToAgent.TryRemove(connectionId, out var agentId))
-            _agentToConnection.TryRemove(agentId, out _);
+        {
+            // Only remove the agent->connection entry if it still points to THIS connection.
+            // Prevents a delayed disconnect of an old connection from evicting a newer reconnect.
+            _agentToConnection.TryRemove(new KeyValuePair<Guid, string>(agentId, connectionId));
+        }
     }
 
     public string? GetConnectionId(Guid agentId) =>
@@ -35,29 +45,41 @@ public class AgentConnectionRegistry
     public bool IsOnline(Guid agentId) => _agentToConnection.ContainsKey(agentId);
 
     /// <summary>
-    /// Register a pending request and return a task that completes when the agent
-    /// reports a result of type <typeparamref name="T"/> with a matching CommandId.
-    /// <paramref name="onTimeout"/> builds the fallback result if the agent never responds.
+    /// Register a pending request bound to <paramref name="expectedAgentId"/> and return a task
+    /// that completes when that agent reports a result of type <typeparamref name="T"/>.
     /// </summary>
-    public Task<T> WaitForResult<T>(string commandId, TimeSpan timeout, Func<T> onTimeout)
+    public async Task<T> WaitForResult<T>(string commandId, Guid expectedAgentId, TimeSpan timeout, Func<T> onTimeout)
     {
         var tcs = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _pending[commandId] = tcs;
+        _pending[commandId] = new PendingEntry(expectedAgentId, tcs);
 
-        var cts = new CancellationTokenSource(timeout);
-        cts.Token.Register(() =>
+        try
         {
-            if (_pending.TryRemove(commandId, out var t))
-                t.TrySetResult(onTimeout()!);
-            cts.Dispose();
-        });
-
-        return tcs.Task.ContinueWith(t => (T)t.Result);
+            using var cts = new CancellationTokenSource(timeout);
+            var obj = await tcs.Task.WaitAsync(cts.Token);
+            return obj is T typed ? typed : onTimeout();
+        }
+        catch (OperationCanceledException)
+        {
+            return onTimeout();
+        }
+        finally
+        {
+            _pending.TryRemove(commandId, out _);
+        }
     }
 
-    public void CompleteResult(string commandId, object result)
+    /// <summary>Complete a pending command only if reported by the expected agent.</summary>
+    public bool CompleteResult(string commandId, Guid reportingAgentId, object result)
     {
-        if (_pending.TryRemove(commandId, out var tcs))
-            tcs.TrySetResult(result);
+        if (_pending.TryGetValue(commandId, out var entry) && entry.ExpectedAgentId == reportingAgentId)
+        {
+            if (_pending.TryRemove(new KeyValuePair<string, PendingEntry>(commandId, entry)))
+            {
+                entry.Tcs.TrySetResult(result);
+                return true;
+            }
+        }
+        return false;
     }
 }

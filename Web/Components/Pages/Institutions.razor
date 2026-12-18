@@ -1,5 +1,6 @@
 @page "/institutions"
 @attribute [Authorize(Roles = "SuperAdmin,InstitutionAdmin")]
+@implements IDisposable
 @inject ServerApiClient Api
 @inject NavigationManager Nav
 @inject AuthenticationStateProvider AuthState
@@ -237,13 +238,13 @@ else
     }
 
     private string GetDownloadUrl(string platform) =>
-        $"/api/download/{_showToken?.Id}/{platform}";
+        $"/download/{_showToken?.Id}/{platform}";
 
     private string GetWindowsInstallerUrl() =>
-        $"/api/download/{_showToken?.Id}/windows-installer";
+        $"/download/{_showToken?.Id}/windows-installer";
 
     private string GetLinuxInstallerUrl() =>
-        $"/api/download/{_showToken?.Id}/linux-installer";
+        $"/download/{_showToken?.Id}/linux-installer";
 
     private async Task OpenRdpCredentials(InstitutionDto inst)
     {
@@ -290,14 +291,39 @@ else
 
     private string GetManualJson() => $$"""
         {
-          "SignalRUrl": "{{Nav.BaseUri.TrimEnd('/')}}monitor",
+          "SignalRUrl": "{{Nav.BaseUri.TrimEnd('/')}}/monitor",
           "JwtToken": "{{_provisionToken}}"
         }
         """;
 
+    private bool _disposed;
+    private CancellationTokenSource? _toastCts;
+
     private void Toast(string msg, bool err)
     {
         _message = msg; _isError = err;
-        _ = Task.Delay(4000).ContinueWith(_ => { _message = null; InvokeAsync(StateHasChanged); });
+        _toastCts?.Cancel();
+        _toastCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _toastCts = cts;
+        _ = ClearToastAsync(cts.Token);
+    }
+
+    private async Task ClearToastAsync(CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(4000, ct);
+            await InvokeAsync(() => { if (_disposed) return; _message = null; StateHasChanged(); });
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+    }
+
+    public void Dispose()
+    {
+        _disposed = true;
+        try { _toastCts?.Cancel(); } catch { }
+        try { _toastCts?.Dispose(); } catch { }
     }
 }

@@ -365,11 +365,11 @@
         try { _captcha = await Api.GetCaptchaAsync(); } catch { _captcha = null; }
     }
 
-    private void ResetForm()
+    private async Task ResetForm()
     {
         _sent = false; _error = null;
         _name = _email = _phone = _subject = _message = "";
-        _ = RefreshCaptcha();
+        await RefreshCaptcha();
     }
 
     private async Task SubmitAsync()

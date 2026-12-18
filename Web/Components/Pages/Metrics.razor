@@ -3,6 +3,7 @@
 @implements IDisposable
 @using System.Security.Claims
 @inject ServerApiClient Api
+@inject AuthenticationStateProvider AuthState
 @inject TimeZoneService TZ
 
 <PageTitle>System Metrics</PageTitle>
@@ -52,11 +53,14 @@ else
                             <span class="pm-tree-caret" @onclick="() => ToggleSub(subKey)" style="cursor:pointer">@(subCollapsed ? "▶" : "▼")</span>
                             <span class="pm-tree-sub-name" @onclick="() => ToggleSub(subKey)" style="cursor:pointer;flex:1">@(sub.Key == "Ungrouped" ? "📂 Ungrouped" : $"🗂️ {sub.Key}")</span>
                             <span class="pm-tree-count">@sub.Count() · @sub.Count(d => d.Online) online</span>
-                            <button class="pm-btn pm-btn-secondary pm-btn-sm pm-tree-moveall"
-                                    @onclick="() => OpenMoveGroup(sub.First().InstitutionId, sub.Key, sub.Count())"
-                                    title="Move all @sub.Count() device(s) in this group">
-                                ⇄ Move all
-                            </button>
+                            @if (_canCommand)
+                            {
+                                <button class="pm-btn pm-btn-secondary pm-btn-sm pm-tree-moveall"
+                                        @onclick="() => OpenMoveGroup(sub.First().InstitutionId, sub.Key, sub.Count())"
+                                        title="Move all @sub.Count() device(s) in this group">
+                                    ⇄ Move all
+                                </button>
+                            }
                         </div>
 
                         @if (!subCollapsed)
@@ -153,6 +157,10 @@ else
 @code {
     private List<AgentMetricsDto> _metrics = [];
     private bool _loading = true;
+    private bool _canCommand;
+    private bool _disposed;
+    private readonly CancellationTokenSource _disposeCts = new();
+    private CancellationTokenSource? _toastCts;
 
     // Tree expand/collapse state (collapsed sets — default expanded)
     private HashSet<string> _collapsedInst = new();
@@ -195,12 +203,20 @@ else
 
     private async Task ClearMoveMsgAsync()
     {
-        await Task.Delay(3000);
-        _moveMsg = null;
-        await InvokeAsync(StateHasChanged);
+        _toastCts?.Cancel();
+        _toastCts?.Dispose();
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+        _toastCts = cts;
+        try
+        {
+            await Task.Delay(3000, cts.Token);
+            await InvokeAsync(() => { if (_disposed) return; _moveMsg = null; StateHasChanged(); });
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
     }
     private string _filter = "";
-    private System.Threading.Timer? _timer;
+    private PeriodicTimer? _pollTimer;
 
     private List<AgentMetricsDto> Filtered =>
         _metrics.Where(m => string.IsNullOrWhiteSpace(_filter) ||
@@ -214,15 +230,45 @@ else
 
     protected override async Task OnInitializedAsync()
     {
+        var auth = await AuthState.GetAuthenticationStateAsync();
+        var role = auth.User.FindFirst(ClaimTypes.Role)?.Value ?? "Viewer";
+        _canCommand = role is "SuperAdmin" or "InstitutionAdmin";
+
         await Load();
-        _knownSubgroups = await Api.GetSubgroupsAsync() ?? [];
-        _loading = false;
-        // Poll every 5 seconds for fresh metrics
-        _timer = new System.Threading.Timer(async _ =>
+        if (_canCommand)
         {
-            await Load();
-            await InvokeAsync(StateHasChanged);
-        }, null, 5000, 5000);
+            try { _knownSubgroups = await Api.GetSubgroupsAsync() ?? []; }
+            catch { _knownSubgroups = []; }
+        }
+        _loading = false;
+
+        _pollTimer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+        _ = PollLoopAsync(_pollTimer, _disposeCts.Token);
+    }
+
+    private async Task PollLoopAsync(PeriodicTimer timer, CancellationToken ct)
+    {
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                List<AgentMetricsDto>? fresh = null;
+                try { fresh = await Api.GetMetricsAsync(); }
+                catch { continue; }
+
+                if (fresh != null)
+                {
+                    await InvokeAsync(() =>
+                    {
+                        if (_disposed) return;
+                        _metrics = fresh;
+                        StateHasChanged();
+                    });
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
     }
 
     private async Task Load()
@@ -319,5 +365,12 @@ else
         return parts.Length > 2 ? string.Join(" ", parts[1..]) : name;
     }
 
-    public void Dispose() => _timer?.Dispose();
+    public void Dispose()
+    {
+        _disposed = true;
+        try { _disposeCts.Cancel(); } catch { }
+        try { _pollTimer?.Dispose(); } catch { }
+        try { _toastCts?.Dispose(); } catch { }
+        try { _disposeCts.Dispose(); } catch { }
+    }
 }
