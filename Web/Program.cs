@@ -20,7 +20,7 @@ try
            .WriteTo.Seq(ctx.Configuration["Seq:Url"] ?? "http://seq:5341"));
 
     builder.Services.AddRazorComponents().AddInteractiveServerComponents();
-    builder.Services.AddControllers();
+    builder.Services.AddControllersWithViews();
     builder.Services.AddHttpContextAccessor();
 
     // Behind the Caddy reverse proxy, TLS is terminated at Caddy and requests reach
