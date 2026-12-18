@@ -14,5 +14,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Shared\PeripheralMonitor.Shared.csproj" />
+    <InternalsVisibleTo Include="PeripheralMonitor.Tests" />
   </ItemGroup>
 </Project>

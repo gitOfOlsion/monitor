@@ -300,6 +300,39 @@ public class ServerApiClient
     public Task<List<AuditLogDto>?> GetAuditLogsAsync(int count = 500) =>
         GetAuthJsonAsync<List<AuditLogDto>>($"/api/audit?count={count}");
 
+    // ── PC Security & Software Audit ──────────────────────────────────────
+    public async Task<SystemAuditReport?> GetLatestSystemAuditAsync(Guid agentId)
+    {
+        try
+        {
+            using var req = await CreateAuthRequestAsync(HttpMethod.Get, $"/api/agents/{agentId}/audit");
+            using var r = await _http.SendAsync(req);
+            if (r.StatusCode == System.Net.HttpStatusCode.NoContent || !r.IsSuccessStatusCode) return null;
+            return await TryReadJsonAsync<SystemAuditReport>(r.Content);
+        }
+        catch { return null; }
+    }
+
+    public async Task<(SystemAuditReport? report, string? error)> RunSystemAuditAsync(Guid agentId)
+    {
+        try
+        {
+            using var req = await CreateAuthRequestAsync(HttpMethod.Post, $"/api/agents/{agentId}/audit");
+            using var r = await _http.SendAsync(req);
+            if (r.IsSuccessStatusCode)
+            {
+                var report = await TryReadJsonAsync<SystemAuditReport>(r.Content);
+                return (report, report == null ? "Invalid audit response from server." : null);
+            }
+            var err = await TryReadJsonAsync<ErrorResponse>(r.Content);
+            return (null, err?.Error ?? $"Audit failed (HTTP {(int)r.StatusCode}).");
+        }
+        catch (Exception ex)
+        {
+            return (null, $"Audit request failed: {ex.Message}");
+        }
+    }
+
     // ── Templates ─────────────────────────────────────────────────────────
     public Task<List<AgentTemplateDto>?> GetTemplatesAsync() =>
         GetAuthJsonAsync<List<AgentTemplateDto>>("/api/templates");

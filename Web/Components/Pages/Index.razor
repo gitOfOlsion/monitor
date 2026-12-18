@@ -5,9 +5,9 @@
 @inject NavigationManager Nav
 @inject ServerApiClient Api
 
-<Seo Title="USB & Device Monitoring with Browser Remote Desktop | Peripheral Monitor"
-     SocialTitle="Peripheral Monitor: USB & device monitoring with remote desktop in the browser"
-     Description="Track USB drives, keyboards and other peripherals in real time, watch live CPU and memory, and open remote desktop in the browser for every Windows and Linux PC."
+<Seo Title="PC Monitoring, Security Audit & Browser Remote Desktop | Peripheral Monitor"
+     SocialTitle="Peripheral Monitor: PC monitoring, security audits & browser remote desktop"
+     Description="Monitor USB peripherals, live CPU and memory, audit installed software and open ports, and open browser remote desktop for your home PC, work computer, or entire organisation."
      Path="/" JsonLd="_jsonLd" />
 
 <div class="pm-landing">
@@ -32,12 +32,12 @@
     <section class="pm-hero" aria-labelledby="hero-title">
         <div class="pm-hero-inner">
             <div>
-                <span class="pm-hero-eyebrow"><Icon Name="activity" Size="15" /> USB, peripheral and PC monitoring for institutions</span>
-                <h1 id="hero-title">Monitor every device, <em>across every institution.</em></h1>
+                <span class="pm-hero-eyebrow"><Icon Name="activity" Size="15" /> PC monitoring, security audits & remote desktop — personal or enterprise</span>
+                <h1 id="hero-title">Monitor every PC, <em>from your home desk to an entire organisation.</em></h1>
                 <p class="pm-hero-sub">
-                    See USB drives, keyboards, mice and headsets the moment they connect, watch live CPU,
-                    memory and network use, and open a remote desktop in the browser, for every Windows
-                    and Linux PC in one calm dashboard.
+                    Keep an eye on your personal home computer, remote work PC, or hundreds of lab and office machines.
+                    Track USB peripherals in real time, watch live CPU and memory, audit installed software and open ports,
+                    and open a remote desktop right in your browser.
                 </p>
                 <div class="pm-hero-cta">
                     <a href="/demo" class="pm-btn pm-btn-primary pm-btn-lg">Start a free demo <Icon Name="arrow" Size="17" /></a>
@@ -59,9 +59,9 @@
                     <div class="pm-hp-stat"><strong>3</strong><span>Pending</span></div>
                 </div>
                 <div class="pm-hp-rows">
-                    <div class="pm-hp-row"><time>09:41</time> LAB1-PC07 · USB drive <span class="pm-badge pm-badge-connected">Connected</span></div>
-                    <div class="pm-hp-row"><time>09:39</time> LIB-DESK02 · Headset <span class="pm-badge pm-badge-disconnected">Disconnected</span></div>
-                    <div class="pm-hp-row"><time>09:36</time> ADMIN-04 · Keyboard <span class="pm-badge pm-badge-modified">Modified</span></div>
+                    <div class="pm-hp-row"><time>09:41</time> HOME-PC · USB drive <span class="pm-badge pm-badge-connected">Connected</span></div>
+                    <div class="pm-hp-row"><time>09:39</time> WORK-LAPTOP · Headset <span class="pm-badge pm-badge-disconnected">Disconnected</span></div>
+                    <div class="pm-hp-row"><time>09:36</time> LAB1-PC07 · Keyboard <span class="pm-badge pm-badge-modified">Modified</span></div>
                 </div>
                 <div class="pm-hp-spark">
                     <svg viewBox="0 0 300 62" preserveAspectRatio="none">
@@ -121,8 +121,8 @@
             <ol class="pm-steps">
                 <li class="pm-step">
                     <span class="pm-step-num">1</span>
-                    <h3>Create your institution</h3>
-                    <p>Add a school, company or department and invite admins. Each institution only sees its own machines.</p>
+                    <h3>Create your workspace</h3>
+                    <p>Set up a private space for your personal home PC, work computer, or an entire school or company. Every workspace only sees its own machines.</p>
                 </li>
                 <li class="pm-step">
                     <span class="pm-step-num">2</span>
@@ -141,8 +141,13 @@
     <!-- Who it's for -->
     <section class="pm-services pm-audience-section" aria-labelledby="audience-title">
         <div class="pm-services-inner">
-            <h2 id="audience-title">Built for teams that look after many PCs</h2>
+            <h2 id="audience-title">Built for one PC or a thousand</h2>
             <div class="pm-audience-grid">
+                <article class="pm-audience">
+                    <span class="pm-service-icon"><Icon Name="monitor" Size="20" /></span>
+                    <h3>Home & personal work PCs</h3>
+                    <p>Access your home desktop or work laptop from any browser without port-forwarding, check whether installed apps are up to date, and spot risky open ports.</p>
+                </article>
                 <article class="pm-audience">
                     <span class="pm-service-icon"><Icon Name="building" Size="20" /></span>
                     <h3>Schools and universities</h3>
@@ -151,12 +156,12 @@
                 <article class="pm-audience">
                     <span class="pm-service-icon"><Icon Name="users" Size="20" /></span>
                     <h3>Companies and IT teams</h3>
-                    <p>Monitor office and remote workstations, block unapproved applications and support staff without installing a remote-access client.</p>
+                    <p>Monitor office and remote workstations, block unapproved applications, audit endpoint security, and support staff without installing a remote-access client.</p>
                 </article>
                 <article class="pm-audience">
                     <span class="pm-service-icon"><Icon Name="shield" Size="20" /></span>
                     <h3>Hospitals and public sector</h3>
-                    <p>Track removable storage on sensitive machines and keep a full audit trail of every administrative action.</p>
+                    <p>Track removable storage on sensitive machines, review desktop hardening posture, and keep a full audit trail of every administrative action.</p>
                 </article>
             </div>
         </div>
@@ -184,8 +189,8 @@
             <div class="pm-contact-intro">
                 <h2 id="contact-title">Get in touch</h2>
                 <p>
-                    Questions about deployment, pricing, or whether Peripheral Monitor fits your
-                    institution? Send a message and we'll get back to you.
+                    Questions about setting up a personal home or work PC, deploying across an organisation,
+                    or pricing? Send a message and we'll get back to you.
                 </p>
                 <ul class="pm-contact-points">
                     <li><Icon Name="mail" /> Tell us about your setup and we'll advise</li>
@@ -281,17 +286,19 @@
     private readonly Faq[] _faq =
     {
         new("What does Peripheral Monitor do?",
-            "It shows every Windows and Linux PC in your institutions in one dashboard: which USB and other peripheral devices connect or disconnect, live CPU, memory, disk and network use, who is signed in, and a remote desktop you open in the browser."),
+            "It puts your Windows and Linux PCs — whether a single home or work computer or an entire organisation's fleet — in one dashboard: real-time USB and peripheral events, live CPU/RAM/disk/network metrics, installed software and open-port security audits, and browser-based remote desktop."),
+        new("Can I use it just for my personal home PC or work computer?",
+            "Yes. You don't need an IT department or an institution — create your own private workspace, install the one-file agent on your home or work PC, and monitor health, run security audits, or open remote desktop from any browser."),
+        new("Can it check installed software, outdated versions, and open ports?",
+            "Yes. The built-in Security & Software Audit scans installed applications (including the C:\\ drive on Windows), checks for available updates, lists every listening TCP/UDP port with close-or-keep risk guidance, and evaluates desktop security best practices."),
         new("Do I need to open firewall ports or install a remote-desktop client?",
-            "No. The agent on each PC connects out to the server through a secure reverse tunnel, so remote desktop works behind NAT and firewalls with no inbound ports and nothing to install on the admin's computer."),
+            "No. The agent on each PC connects out to the server through a secure reverse tunnel, so remote desktop works behind home routers, NAT and corporate firewalls with no inbound ports and nothing to install on your viewing device."),
         new("Which operating systems are supported?",
-            "Windows (installed as a service from a single .exe) and Linux with systemd (installed from a single .run file). Both installers support silent mass deployment."),
-        new("Which devices can it track?",
-            "USB storage, keyboards, mice, audio devices, HID devices, Bluetooth, storage and displays. Every connect and disconnect is recorded in a history that survives restarts."),
-        new("Can several schools or companies share one installation?",
-            "Yes. Each institution admin sees only their own machines, super admins see everything, and roles keep every tenant's data separate."),
-        new("Can I try it before deploying it everywhere?",
-            "Yes. Start a free 15-day demo: you get your own institution and admin account in seconds, with all features except application control."),
+            "Windows (installed as a service from a single .exe) and Linux with systemd (installed from a single .run file). Both installers work with a single click for personal PCs or silently for mass deployment."),
+        new("Can several people, teams, or organisations share one installation?",
+            "Yes. Each workspace or institution admin sees only their own machines, super admins see everything, and role-based access keeps every tenant's data separate."),
+        new("Can I try it before committing?",
+            "Yes. Start a free 15-day demo: you get your own private workspace and account in seconds, with remote desktop, live metrics, security audits, and reports ready to use."),
     };
 
     // ── Structured data for search engines (JSON-LD) ───────────────────────
@@ -327,7 +334,7 @@
                     ["operatingSystem"] = "Windows, Linux",
                     ["url"] = site + "/",
                     ["image"] = site + "/og-image.png",
-                    ["description"] = "USB and peripheral device monitoring, live system metrics, browser-based remote desktop and application control for every Windows and Linux PC across your institutions.",
+                    ["description"] = "USB and peripheral device monitoring, live system metrics, installed software and open-port security audits, browser-based remote desktop, and application control for personal home PCs, work computers, and institutional fleets on Windows and Linux.",
                     ["featureList"] = _services.Select(s => s.Title).ToArray(),
                     ["offers"] = new Dictionary<string, object>
                     {
@@ -410,9 +417,13 @@
             "Open a full remote desktop session (RDP on Windows, VNC on Linux) straight from the browser — no client to install. Works even for machines behind NAT, thanks to a secure reverse tunnel.",
             new[] { "Clientless RDP in the browser", "Works behind NAT / firewalls", "No inbound ports required" },
             SvgRemote),
-        new("tenant", "globe", "Multi-institution management",
-            "Each institution admin sees only their own devices; super admins see everything. Roles keep every tenant's data cleanly separated.",
-            new[] { "Institution-scoped access", "SuperAdmin / Admin / Viewer roles", "Clean tenant isolation" },
+        new("audit", "lock", "Security & software audit",
+            "Analyze installed applications and versions across the C:\\ drive and system, detect outdated software, inspect every open TCP/UDP port with security recommendations, and score desktop hardening best practices.",
+            new[] { "Installed apps & outdated version checks", "Open port risk & close/keep advice", "Desktop PC security hardening report" },
+            SvgControl),
+        new("tenant", "globe", "Personal & multi-org workspaces",
+            "Use a private workspace for your own home and work PCs, or isolate multiple schools, departments and companies under one deployment with role-based access.",
+            new[] { "Works for 1 personal PC or 1,000+ fleet PCs", "SuperAdmin / Admin / Viewer roles", "Clean workspace & tenant isolation" },
             SvgTenant),
         new("control", "shield","Application control",
             "Block the file types and applications you don't want running on managed machines — stop games or unapproved software from launching, enforced on the device.",

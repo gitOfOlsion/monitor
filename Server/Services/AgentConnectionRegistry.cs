@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using PeripheralMonitor.Shared.Models;
 
 namespace PeripheralMonitor.Server.Services;
 
@@ -16,6 +17,12 @@ public class AgentConnectionRegistry
     private readonly ConcurrentDictionary<Guid, string> _agentToConnection = new();
     private readonly ConcurrentDictionary<string, Guid> _connectionToAgent = new();
     private readonly ConcurrentDictionary<string, PendingEntry> _pending = new();
+    private readonly ConcurrentDictionary<Guid, SystemAuditReport> _latestAudits = new();
+
+    public void SaveLatestAudit(Guid agentId, SystemAuditReport report) => _latestAudits[agentId] = report;
+
+    public SystemAuditReport? GetLatestAudit(Guid agentId) =>
+        _latestAudits.TryGetValue(agentId, out var r) ? r : null;
 
     public void Register(Guid agentId, string connectionId)
     {

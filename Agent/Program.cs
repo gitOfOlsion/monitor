@@ -44,6 +44,7 @@ try
             svc.AddSingleton<CommandExecutor>();
             svc.AddSingleton<FileShareService>();
             svc.AddSingleton<TunnelClient>();
+            svc.AddSingleton<SystemAuditService>();
 #if PLATFORM_WINDOWS
             svc.AddSingleton<IDeviceMonitor>(sp =>
                 new WindowsDeviceMonitor(sp.GetRequiredService<ILogger<WindowsDeviceMonitor>>()));

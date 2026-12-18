@@ -371,14 +371,16 @@ public static class FeatureCatalog
     public const string PowerControl  = "power-control";
     public const string AppInstall    = "app-install";
     public const string Reports       = "reports";
+    public const string SecurityAudit = "security-audit";
 
     public static readonly List<FeatureDefinition> All = new()
     {
-        new(FileShare,     "File Share",            "Upload, download and delete files in the device's shared folder.", "📁", true,  false),
-        new(RemoteDesktop, "Remote Desktop",        "Browser-based RDP/VNC access to the device.",                       "🖥️", true,  false),
-        new(PowerControl,  "Restart / Shutdown",    "Remotely restart, shut down, or cancel a pending power action.",    "⏻", true,  false),
-        new(Reports,       "Reports",               "Generate and print filtered event reports for devices.",            "📄", false, false),
-        new(AppInstall,    "Application Control",   "Block users from installing or running disallowed file types (e.g. games, unapproved software) on the device.", "🛡️", false, true),
+        new(FileShare,     "File Share",               "Upload, download and delete files in the device's shared folder.", "📁", true,  false),
+        new(RemoteDesktop, "Remote Desktop",           "Browser-based RDP/VNC access to the device.",                       "🖥️", true,  false),
+        new(PowerControl,  "Restart / Shutdown",       "Remotely restart, shut down, or cancel a pending power action.",    "⏻", true,  false),
+        new(SecurityAudit, "Security & Software Audit","Scan installed software & versions (C:\\ / system), check updates, inspect open ports, and generate a desktop security best-practice report.", "🔎", true, false),
+        new(Reports,       "Reports",                  "Generate and print filtered event reports for devices.",            "📄", false, false),
+        new(AppInstall,    "Application Control",      "Block users from installing or running disallowed file types (e.g. games, unapproved software) on the device.", "🛡️", false, true),
     };
 
     public static FeatureDefinition? Find(string key) => All.FirstOrDefault(f => f.Key == key);
@@ -466,4 +468,64 @@ public class ReportResultDto
     public int    TotalRows        { get; set; }
     public bool   Truncated        { get; set; }   // true if hit the 5000 cap
     public DateTime GeneratedAtUtc { get; set; } = DateTime.UtcNow;
+}
+
+// ── PC Security & Software Audit ────────────────────────────────────────────
+public class InstalledSoftwareItem
+{
+    public string  Name            { get; set; } = "";
+    public string  Version         { get; set; } = "";
+    public string? LatestVersion   { get; set; }
+    public bool    IsOutdated      { get; set; }
+    public string? Publisher       { get; set; }
+    public string? InstallLocation { get; set; }
+    public string? InstallDrive    { get; set; }   // e.g. "C:\" on Windows, "/" on Linux
+    public string? InstallDate     { get; set; }
+    public string  Source          { get; set; } = "Registry"; // Registry | Winget | Dpkg | Rpm
+}
+
+public class OpenPortItem
+{
+    public string Protocol       { get; set; } = "TCP"; // TCP | UDP
+    public string LocalAddress   { get; set; } = "";
+    public int    Port           { get; set; }
+    public int    ProcessId      { get; set; }
+    public string ProcessName    { get; set; } = "";
+    public string Exposure       { get; set; } = "Localhost"; // Localhost | Network
+    public string ServiceHint    { get; set; } = "";
+    public string RiskLevel      { get; set; } = "Info";      // Critical | High | Medium | Low | Info
+    public string Recommendation { get; set; } = "Keep";      // Close | Restrict to Localhost | Keep if Needed | Safe (Local Only)
+    public string Reason         { get; set; } = "";
+}
+
+public class SecurityCheckItem
+{
+    public string Category       { get; set; } = "";  // Firewall | Endpoint Protection | Remote Access | Updates | Encryption | Accounts & Policy | Network Exposure | Storage
+    public string Title          { get; set; } = "";
+    public string Status         { get; set; } = "Info"; // Pass | Warn | Fail | Info
+    public string CurrentValue   { get; set; } = "";
+    public string Recommendation { get; set; } = "";
+}
+
+public class SystemAuditReport
+{
+    public string   CommandId             { get; set; } = "";
+    public bool     Success               { get; set; }
+    public string?  Message               { get; set; }
+    public string   MachineName           { get; set; } = "";
+    public string   OsDescription         { get; set; } = "";
+    public string   TargetDrive           { get; set; } = "";
+    public long     DriveTotalGb          { get; set; }
+    public long     DriveFreeGb           { get; set; }
+    public DateTime ScannedAtUtc          { get; set; } = DateTime.UtcNow;
+    public int      SecurityScore         { get; set; }
+    public int      TotalSoftwareCount    { get; set; }
+    public int      OutdatedSoftwareCount { get; set; }
+    public int      NetworkExposedPorts   { get; set; }
+    public int      RiskyOpenPorts        { get; set; }
+    public bool     UpdateCheckPerformed  { get; set; }
+    public string?  UpdateCheckNote       { get; set; }
+    public List<InstalledSoftwareItem> Software       { get; set; } = [];
+    public List<OpenPortItem>          OpenPorts      { get; set; } = [];
+    public List<SecurityCheckItem>     SecurityChecks { get; set; } = [];
 }
