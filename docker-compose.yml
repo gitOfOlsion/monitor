@@ -1,7 +1,7 @@
 #version: "3.9"
 
 # ── Single version variable — matches Directory.Build.props DotNetVersion ──
-x-dotnet-version: &dotnet-version "10.0"
+x-dotnet-version: &dotnet-version ${DOTNET_VERSION:-10.0}
 
 services:
 
@@ -23,11 +23,13 @@ services:
     networks: [internal]
 
   seq:
-    image: datalust/seq:latest
+    image: datalust/seq:2025.2
     container_name: pm_seq
     restart: unless-stopped
     environment:
       ACCEPT_EULA: "Y"
+      # Seq is strictly internal (networks: [internal], blocked at Caddy), so no UI login is required.
+      SEQ_FIRSTRUN_NOAUTHENTICATION: "True"
     volumes:
       - seq_data:/data
     expose: ["80", "5341"]
@@ -48,14 +50,18 @@ services:
         condition: service_started
     environment:
       ASPNETCORE_ENVIRONMENT:           Production
-      ConnectionStrings__Postgres:      "Host=db;Port=5432;Database=peripheral_monitor;Username=pm_user;Password=${DB_PASSWORD:?DB_PASSWORD is required}"
+      ASPNETCORE_HTTP_PORTS:            ""
+      ConnectionStrings__Postgres:      "Host=db;Port=5432;Database=peripheral_monitor;Username=pm_user;Password=${DB_PASSWORD:?DB_PASSWORD is required};GSS Encryption Mode=Disable"
       Jwt__Secret:                      ${JWT_SECRET:?JWT_SECRET is required}
       InternalApiKey:                   ${INTERNAL_API_KEY:-${JWT_SECRET:?JWT_SECRET is required}}
+      DataProtection__KeyDirectory:     /var/lib/pm-server-keys
       SuperAdminPassword:               ${SUPER_ADMIN_PASSWORD:?SUPER_ADMIN_PASSWORD is required}
       PublicUrl:                        ${PUBLIC_URL:-https://monitorhubs.net}
       GuacamoleSecret:                  ${GUACAMOLE_SECRET:?GUACAMOLE_SECRET is required}
       GuacamoleJsonKey:                 ${GUACAMOLE_JSON_KEY:?GUACAMOLE_JSON_KEY is required}
       Seq__Url:                         http://seq:5341
+    volumes:
+      - server_keys:/var/lib/pm-server-keys
     networks: [internal]
     expose: ["5000"]
 
@@ -70,6 +76,7 @@ services:
     depends_on: [server, seq]
     environment:
       ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_HTTP_PORTS:  ""
       ServerApiUrl:           http://server:5000
       InternalApiKey:         ${INTERNAL_API_KEY:-${JWT_SECRET:?JWT_SECRET is required}}
       DataProtection__KeyDirectory: /var/lib/pm-web-keys
@@ -138,6 +145,7 @@ volumes:
   seq_data:
   caddy_data:
   caddy_config:
+  server_keys:
   web_keys:
 
 networks:

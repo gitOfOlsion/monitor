@@ -61,5 +61,6 @@ COPY Agent/Installers/install.sh  /app/agent-packages/installers/install.sh
 COPY Agent/Installers/linux-run-header.sh /app/agent-packages/installers/linux-run-header.sh
 
 
+ENV ASPNETCORE_HTTP_PORTS=""
 EXPOSE 5000
 ENTRYPOINT ["dotnet", "PeripheralMonitor.Server.dll"]

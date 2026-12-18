@@ -17,5 +17,6 @@ RUN dotnet publish Web/PeripheralMonitor.Web.csproj \
 FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION} AS runtime
 WORKDIR /app
 COPY --from=build /app/publish .
+ENV ASPNETCORE_HTTP_PORTS=""
 EXPOSE 5001
 ENTRYPOINT ["dotnet", "PeripheralMonitor.Web.dll"]
