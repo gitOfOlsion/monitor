@@ -80,6 +80,7 @@ try
     app.UseAuthorization();
     app.UseAntiforgery();
     app.MapControllers();
+    app.MapGet("/health", () => Results.Ok(new { status = "ok", ts = DateTime.UtcNow }));
 
     // ── Search engines: robots.txt + sitemap.xml, built from the public URL ──
     var site = SiteUrl.Base(app.Configuration);
