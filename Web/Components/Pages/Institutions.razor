@@ -6,13 +6,13 @@
 @inject AuthenticationStateProvider AuthState
 @inject TimeZoneService TZ
 
-<PageTitle>Institutions — Peripheral Monitor</PageTitle>
+<PageTitle>Workspaces & Institutions — Peripheral Monitor</PageTitle>
 
 <div class="pm-page-header">
-    <h1>@(_isSuperAdmin ? "Institutions" : "My Institution")</h1>
+    <h1>@(_isSuperAdmin ? "Workspaces & Institutions" : "My Workspace")</h1>
     @if (_isSuperAdmin)
     {
-        <button class="pm-btn pm-btn-primary" @onclick="() => _showCreate = true">+ New Institution</button>
+        <button class="pm-btn pm-btn-primary" @onclick="() => _showCreate = true">+ New Workspace</button>
     }
 </div>
 
@@ -20,16 +20,21 @@
 {
     <div class="pm-modal-overlay" @onclick="() => _showCreate = false">
         <div class="pm-modal" @onclick:stopPropagation>
-            <h2>New Institution</h2>
-            <div class="pm-field"><label>Name</label><input class="pm-input" @bind="_newName" placeholder="Tirana University" /></div>
+            <h2>New Workspace / Institution</h2>
+            <div class="pm-field"><label>Name</label><input class="pm-input" @bind="_newName" placeholder="e.g. My Home PCs, Work Setup, or Tirana University" /></div>
             <div class="pm-field"><label>Type</label>
                 <select class="pm-input" @bind="_newType">
-                    <option value="University">University</option><option value="School">School</option>
-                    <option value="Company">Company</option><option value="Hospital">Hospital</option>
-                    <option value="Government">Government</option><option value="Other">Other</option>
+                    <option value="Personal">Personal / Home</option>
+                    <option value="Work">Work / Freelance</option>
+                    <option value="Company">Company</option>
+                    <option value="University">University</option>
+                    <option value="School">School</option>
+                    <option value="Hospital">Hospital</option>
+                    <option value="Government">Government</option>
+                    <option value="Other">Other</option>
                 </select>
             </div>
-            <div class="pm-field"><label>Contact Email</label><input class="pm-input" @bind="_newEmail" type="email" placeholder="it@@institution.edu" /></div>
+            <div class="pm-field"><label>Contact Email</label><input class="pm-input" @bind="_newEmail" type="email" placeholder="you@@example.com" /></div>
             <div class="pm-modal-actions">
                 <button class="pm-btn pm-btn-secondary" @onclick="() => _showCreate = false">Cancel</button>
                 <button class="pm-btn pm-btn-primary" @onclick="CreateAsync" disabled="@(string.IsNullOrWhiteSpace(_newName))">Create</button>

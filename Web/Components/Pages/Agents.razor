@@ -114,6 +114,7 @@ else
                                                             <button class="pm-btn pm-btn-secondary pm-btn-sm" @onclick="() => ApproveAsync(a.Id)">↻ Re-issue</button>
                                                         }
                                                         <button class="pm-btn pm-btn-secondary pm-btn-sm" @onclick="() => OpenFiles(a)" title="Shared files">📁 Files</button>
+                                                        <a class="pm-btn pm-btn-secondary pm-btn-sm" href="/security-audit/@a.Id" title="Security, software & open-port audit">🔎 Audit</a>
                                                         @if (_canCommand)
                                                         {
                                                             <button class="pm-btn pm-btn-primary pm-btn-sm" @onclick="() => ConnectRemoteDesktop(a)" title="Remote desktop via browser">🖥️ Remote Desktop</button>

@@ -368,6 +368,52 @@ public class AgentsController : ScopedController
         return Ok(new { message = result.Message });
     }
 
+    /// <summary>Return the most recent cached Security & Software Audit report for an agent, if any.</summary>
+    [HttpGet("{id:guid}/audit")]
+    public async Task<IActionResult> GetLatestSystemAudit(Guid id)
+    {
+        if (!TryGetCaller(out var c, out var err)) return err!;
+        var agent = await _svc.GetAgentByIdAsync(id, c.Scope);
+        if (agent == null) return NotFound(new { error = "Agent not found or out of scope" });
+        if (!await _features.IsEnabledAsync(FeatureCatalog.SecurityAudit, id))
+            return BadRequest(new { error = "The Security & Software Audit feature is disabled for this device." });
+
+        var report = _connections.GetLatestAudit(id);
+        return report == null ? NoContent() : Ok(report);
+    }
+
+    /// <summary>Trigger a live Security & Software Audit on an online agent (C:\ apps, updates, open ports, desktop hardening).</summary>
+    [HttpPost("{id:guid}/audit")]
+    public async Task<IActionResult> RunSystemAudit(Guid id)
+    {
+        if (!TryGetCaller(out var c, out var err)) return err!;
+        if (c.Role == "Viewer") return Forbid();
+
+        var agent = await _svc.GetAgentByIdAsync(id, c.Scope);
+        if (agent == null) return NotFound(new { error = "Agent not found or out of scope" });
+        if (!await _features.IsEnabledAsync(FeatureCatalog.SecurityAudit, id))
+            return BadRequest(new { error = "The Security & Software Audit feature is disabled for this device." });
+
+        var connectionId = _connections.GetConnectionId(id);
+        if (connectionId == null) return BadRequest(new { error = "Agent is offline" });
+
+        var commandId = Guid.NewGuid().ToString("N");
+        var waitTask = _connections.WaitForResult<SystemAuditReport>(commandId, id, TimeSpan.FromSeconds(60),
+            () => new SystemAuditReport { CommandId = commandId, Success = false, Message = "Timed out waiting for agent audit response (update check may still be running)." });
+
+        await _hub.Clients.Client(connectionId).SendAsync("RunSystemAudit", commandId);
+        var report = await waitTask;
+
+        await _audit.LogAsync(c.Actor, c.Role, c.InstitutionId, "agent.security.audit",
+            agent.MachineName, report.Success
+                ? $"score={report.SecurityScore}, apps={report.TotalSoftwareCount}, outdated={report.OutdatedSoftwareCount}, riskyPorts={report.RiskyOpenPorts}"
+                : $"failed: {report.Message}",
+            c.Ip);
+
+        if (!report.Success) return BadRequest(new { error = report.Message ?? "Audit failed" });
+        return Ok(report);
+    }
+
     /// <summary>
     /// Generate a Guacamole connection URL for web-based RDP/VNC access to this agent.
     /// Uses Guacamole's guacamole-auth-json extension: we build a signed+encrypted JSON

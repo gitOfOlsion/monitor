@@ -36,6 +36,7 @@
                     <li><NavLink href="/events"><Icon Name="events" /> Events</NavLink></li>
                     <li><NavLink href="/analytics"><Icon Name="chart" /> Analytics</NavLink></li>
                     <li><NavLink href="/metrics"><Icon Name="activity" /> Metrics</NavLink></li>
+                    <li><NavLink href="/security-audit"><Icon Name="lock" /> Security Audit</NavLink></li>
 
                     <!-- Admin links: SuperAdmin + InstitutionAdmin -->
                     <AuthorizeView Roles="SuperAdmin,InstitutionAdmin" Context="adminAuth">
@@ -64,7 +65,7 @@
                         <li>
                             <NavLink href="/institutions">
                                 <Icon Name="building" />
-                                @(instAuth.User.IsInRole("SuperAdmin") ? "Institutions" : "My Institution")
+                                @(instAuth.User.IsInRole("SuperAdmin") ? "Workspaces" : "My Workspace")
                             </NavLink>
                         </li>
                     </AuthorizeView>

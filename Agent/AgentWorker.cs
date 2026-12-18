@@ -14,9 +14,10 @@ public class AgentWorker : BackgroundService
     private readonly IDeviceMonitor   _monitor;
     private readonly DiscoveryService _discovery;
     private readonly CommandExecutor  _commands;
-    private readonly FileShareService _files;
-    private readonly TunnelClient     _tunnel;
-    private readonly IConfiguration   _config;
+    private readonly FileShareService   _files;
+    private readonly TunnelClient       _tunnel;
+    private readonly SystemAuditService _audit;
+    private readonly IConfiguration     _config;
     private readonly ILogger<AgentWorker> _log;
 
     private readonly string        _machineName = Environment.MachineName;
@@ -29,8 +30,8 @@ public class AgentWorker : BackgroundService
     private readonly EventStore _store;
     private readonly AppControlEnforcer _appControl;
 
-    public AgentWorker(IConfiguration c, IDeviceMonitor m, DiscoveryService d, CommandExecutor cmd, FileShareService files, TunnelClient tunnel, ILogger<AgentWorker> l)
-    { _config = c; _monitor = m; _discovery = d; _commands = cmd; _files = files; _tunnel = tunnel; _log = l; _store = new EventStore(l); _appControl = new AppControlEnforcer(l); }
+    public AgentWorker(IConfiguration c, IDeviceMonitor m, DiscoveryService d, CommandExecutor cmd, FileShareService files, TunnelClient tunnel, SystemAuditService audit, ILogger<AgentWorker> l)
+    { _config = c; _monitor = m; _discovery = d; _commands = cmd; _files = files; _tunnel = tunnel; _audit = audit; _log = l; _store = new EventStore(l); _appControl = new AppControlEnforcer(l); }
 
     /// <summary>Returns the currently logged-in interactive user, or null if none.</summary>
     // ── Win32 Terminal Services API (works from Session 0 services) ─────────
@@ -763,6 +764,14 @@ public class AgentWorker : BackgroundService
             var listing = _files.ListFiles(commandId);
             try { await _hub!.SendAsync("SharedFolderListing", listing); }
             catch (Exception ex) { _log.LogWarning(ex, "Failed to send folder listing"); }
+        });
+
+        _hub.On<string>("RunSystemAudit", async commandId =>
+        {
+            _log.LogInformation("Running Security & Software Audit {Id}", commandId);
+            var report = await _audit.RunAuditAsync(commandId);
+            try { await _hub!.SendAsync("SystemAuditResult", report); }
+            catch (Exception ex) { _log.LogWarning(ex, "Failed to send system audit result"); }
         });
 
         // Remote desktop tunnel: server asks us to connect to our own local RDP/VNC port

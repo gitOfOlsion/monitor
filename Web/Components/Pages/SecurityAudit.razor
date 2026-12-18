@@ -1,0 +1,377 @@
+@page "/security-audit"
+@page "/security-audit/{AgentId:guid}"
+@attribute [Authorize]
+@inject ServerApiClient Api
+@inject AuthenticationStateProvider AuthState
+@inject TimeZoneService TZ
+@inject IJSRuntime JS
+
+<PageTitle>Security &amp; Software Audit — Peripheral Monitor</PageTitle>
+
+<div class="pm-page-header pm-no-print">
+    <div>
+        <h1>Security &amp; Software Audit</h1>
+        <p class="pm-subtitle">Analyze installed software &amp; updates (C:\ / system), open TCP/UDP ports, and desktop security best practices.</p>
+    </div>
+    <div class="pm-header-actions" style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:center">
+        @if (_report != null)
+        {
+            <button class="pm-btn pm-btn-secondary" @onclick="PrintAsync">🖨️ Print / Save PDF</button>
+        }
+    </div>
+</div>
+
+<div class="pm-card pm-no-print" style="margin-bottom:1rem">
+    <div style="display:flex;gap:.75rem;flex-wrap:wrap;align-items:flex-end">
+        <div class="pm-field" style="flex:1;min-width:240px;margin:0">
+            <label for="audit-agent">Select PC / Agent</label>
+            <select id="audit-agent" class="pm-input" value="@_selectedAgentId" @onchange="OnAgentChangedAsync">
+                <option value="">— Choose a PC —</option>
+                @foreach (var a in _agents)
+                {
+                    var isOnline = a.Status == "Approved" && a.LastHeartbeat.HasValue && a.LastHeartbeat.Value > DateTime.UtcNow.AddMinutes(-2);
+                    <option value="@a.Id">@a.MachineName (@a.Platform) — @(isOnline ? "Online" : a.Status)</option>
+                }
+            </select>
+        </div>
+
+        @if (_canRunAudit)
+        {
+            <button class="pm-btn pm-btn-primary" @onclick="RunAuditAsync"
+                    disabled="@(_running || string.IsNullOrEmpty(_selectedAgentId))">
+                @(_running ? "Scanning PC (software, updates & ports)…" : "🔎 Run Security & Software Audit")
+            </button>
+        }
+    </div>
+
+    @if (!string.IsNullOrEmpty(_error))
+    {
+        <div class="pm-alert pm-alert-error" style="margin-top:.75rem">@_error</div>
+    }
+    @if (_running)
+    {
+        <div class="pm-alert" style="margin-top:.75rem;background:var(--primary-soft);color:var(--text)">
+            Running live scan on the selected PC (inventorying installed apps, checking available updates, scanning listening ports, and evaluating desktop security posture). This usually takes 5–30 seconds…
+        </div>
+    }
+</div>
+
+@if (_loading)
+{
+    <div class="pm-loading">Loading agents…</div>
+}
+else if (_report == null)
+{
+    <div class="pm-card">
+        <div class="pm-empty">
+            @if (string.IsNullOrEmpty(_selectedAgentId))
+            {
+                <text>Select an online PC above and click <strong>Run Security &amp; Software Audit</strong> to generate a full report.</text>
+            }
+            else
+            {
+                <text>No cached audit report for this PC yet. @(_canRunAudit ? "Click Run Security & Software Audit above to scan it now." : "Ask an administrator to run an audit.")</text>
+            }
+        </div>
+    </div>
+}
+else
+{
+    <!-- Executive summary -->
+    <div class="pm-card" style="margin-bottom:1rem">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:1rem">
+            <div>
+                <h2 style="margin:0">@_report.MachineName — Security &amp; Software Report</h2>
+                <p style="margin:.25rem 0 0;color:var(--text-muted);font-size:13.5px">
+                    @_report.OsDescription · Target Partition: <strong>@_report.TargetDrive</strong>
+                    @if (_report.DriveTotalGb > 0)
+                    {
+                        <text> (@_report.DriveFreeGb GB free / @_report.DriveTotalGb GB total)</text>
+                    }
+                    · Scanned: @_scannedAtDisplay
+                </p>
+            </div>
+            <div class="pm-audit-score @ScoreClass(_report.SecurityScore)">
+                <strong>@_report.SecurityScore</strong>
+                <span>/ 100 Score</span>
+            </div>
+        </div>
+
+        <div class="pm-kpi-grid" style="margin-top:1rem">
+            <div class="pm-kpi">
+                <div class="pm-kpi-value">@_report.TotalSoftwareCount</div>
+                <div class="pm-kpi-label">Installed Apps</div>
+            </div>
+            <div class="pm-kpi">
+                <div class="pm-kpi-value" style="color:@(_report.OutdatedSoftwareCount > 0 ? "var(--warn, #c2703d)" : "var(--ok, #2f8a5b)")">@_report.OutdatedSoftwareCount</div>
+                <div class="pm-kpi-label">Outdated Apps</div>
+            </div>
+            <div class="pm-kpi">
+                <div class="pm-kpi-value">@_report.NetworkExposedPorts</div>
+                <div class="pm-kpi-label">Network-Exposed Ports</div>
+            </div>
+            <div class="pm-kpi">
+                <div class="pm-kpi-value" style="color:@(_report.RiskyOpenPorts > 0 ? "var(--danger, #c0392b)" : "var(--ok, #2f8a5b)")">@_report.RiskyOpenPorts</div>
+                <div class="pm-kpi-label">High / Critical Open Ports</div>
+            </div>
+        </div>
+
+        @if (!string.IsNullOrWhiteSpace(_report.UpdateCheckNote))
+        {
+            <p style="margin:.75rem 0 0;font-size:13px;color:var(--text-muted)">ℹ️ @_report.UpdateCheckNote</p>
+        }
+    </div>
+
+    <!-- Section 1: Desktop PC Security Best Practices -->
+    <div class="pm-card" style="margin-bottom:1rem">
+        <h2 style="margin-top:0">1. Desktop PC Security Best Practices</h2>
+        <div class="pm-table-wrap">
+            <table class="pm-table">
+                <thead>
+                    <tr>
+                        <th>Category</th>
+                        <th>Check</th>
+                        <th>Status</th>
+                        <th>Current State</th>
+                        <th>Recommended Action</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var c in _report.SecurityChecks)
+                    {
+                        <tr>
+                            <td><span class="pm-badge">@c.Category</span></td>
+                            <td><strong>@c.Title</strong></td>
+                            <td><span class="pm-badge @StatusBadgeClass(c.Status)">@c.Status</span></td>
+                            <td>@c.CurrentValue</td>
+                            <td style="font-size:13px;color:var(--text-muted)">@c.Recommendation</td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- Section 2: Open Ports & Risk Analysis -->
+    <div class="pm-card" style="margin-bottom:1rem">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.75rem">
+            <h2 style="margin:0">2. Open Ports &amp; Security Recommendations (@FilteredPorts.Count() / @_report.OpenPorts.Count)</h2>
+            <div class="pm-no-print" style="display:flex;gap:.35rem;flex-wrap:wrap">
+                <button class="pm-btn pm-btn-sm @(_portFilter == "action" ? "pm-btn-primary" : "pm-btn-secondary")" @onclick='() => _portFilter = "action"'>Close / Restrict</button>
+                <button class="pm-btn pm-btn-sm @(_portFilter == "network" ? "pm-btn-primary" : "pm-btn-secondary")" @onclick='() => _portFilter = "network"'>Network Exposed</button>
+                <button class="pm-btn pm-btn-sm @(_portFilter == "all" ? "pm-btn-primary" : "pm-btn-secondary")" @onclick='() => _portFilter = "all"'>All Listeners</button>
+            </div>
+        </div>
+        <div class="pm-table-wrap">
+            <table class="pm-table">
+                <thead>
+                    <tr>
+                        <th>Proto</th>
+                        <th>Address : Port</th>
+                        <th>Service</th>
+                        <th>Process (PID)</th>
+                        <th>Exposure</th>
+                        <th>Risk</th>
+                        <th>Recommendation</th>
+                        <th>Why</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var p in FilteredPorts)
+                    {
+                        <tr>
+                            <td><code>@p.Protocol</code></td>
+                            <td><code>@p.LocalAddress:@p.Port</code></td>
+                            <td>@p.ServiceHint</td>
+                            <td>@p.ProcessName <span style="color:var(--text-muted)">(@p.ProcessId)</span></td>
+                            <td><span class="pm-badge @(p.Exposure == "Network" ? "pm-badge-modified" : "pm-badge-connected")">@p.Exposure</span></td>
+                            <td><span class="pm-badge @RiskBadgeClass(p.RiskLevel)">@p.RiskLevel</span></td>
+                            <td><strong>@p.Recommendation</strong></td>
+                            <td style="font-size:13px;color:var(--text-muted)">@p.Reason</td>
+                        </tr>
+                    }
+                    @if (!FilteredPorts.Any())
+                    {
+                        <tr><td colspan="8" style="text-align:center;color:var(--text-muted)">No ports match this filter.</td></tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- Section 3: Installed Software & Update Status -->
+    <div class="pm-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;margin-bottom:.75rem">
+            <h2 style="margin:0">3. Installed Software &amp; Versions (@FilteredSoftware.Count() / @_report.Software.Count)</h2>
+            <div class="pm-no-print" style="display:flex;gap:.4rem;flex-wrap:wrap;align-items:center">
+                <input class="pm-input" style="width:200px" @bind="_swSearch" @bind:event="oninput" placeholder="Search software…" />
+                <button class="pm-btn pm-btn-sm @(_swFilter == "outdated" ? "pm-btn-primary" : "pm-btn-secondary")" @onclick='() => _swFilter = "outdated"'>Outdated (@_report.OutdatedSoftwareCount)</button>
+                <button class="pm-btn pm-btn-sm @(_swFilter == "drive" ? "pm-btn-primary" : "pm-btn-secondary")" @onclick='() => _swFilter = "drive"'>@_report.TargetDrive Only</button>
+                <button class="pm-btn pm-btn-sm @(_swFilter == "all" ? "pm-btn-primary" : "pm-btn-secondary")" @onclick='() => _swFilter = "all"'>All</button>
+            </div>
+        </div>
+        <div class="pm-table-wrap">
+            <table class="pm-table">
+                <thead>
+                    <tr>
+                        <th>Application</th>
+                        <th>Installed Version</th>
+                        <th>Latest Version</th>
+                        <th>Status</th>
+                        <th>Publisher</th>
+                        <th>Drive / Location</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var s in FilteredSoftware)
+                    {
+                        <tr>
+                            <td><strong>@s.Name</strong></td>
+                            <td><code>@s.Version</code></td>
+                            <td>@(string.IsNullOrEmpty(s.LatestVersion) ? "—" : s.LatestVersion)</td>
+                            <td>
+                                @if (s.IsOutdated)
+                                {
+                                    <span class="pm-badge pm-badge-disconnected">Update available</span>
+                                }
+                                else if (_report.UpdateCheckPerformed)
+                                {
+                                    <span class="pm-badge pm-badge-connected">Up to date</span>
+                                }
+                                else
+                                {
+                                    <span class="pm-badge">Inventoried</span>
+                                }
+                            </td>
+                            <td style="font-size:13px;color:var(--text-muted)">@(s.Publisher ?? "—")</td>
+                            <td style="font-size:12.5px;color:var(--text-muted);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+                                title="@(s.InstallLocation ?? s.InstallDrive)">
+                                @(s.InstallLocation ?? s.InstallDrive ?? "—")
+                            </td>
+                        </tr>
+                    }
+                    @if (!FilteredSoftware.Any())
+                    {
+                        <tr><td colspan="6" style="text-align:center;color:var(--text-muted)">No software matches this filter.</td></tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    </div>
+}
+
+@code {
+    [Parameter] public Guid? AgentId { get; set; }
+
+    private List<AgentDto> _agents = [];
+    private string _selectedAgentId = "";
+    private SystemAuditReport? _report;
+    private string _scannedAtDisplay = "—";
+    private bool _loading = true;
+    private bool _running;
+    private bool _canRunAudit;
+    private string? _error;
+
+    private string _portFilter = "network";
+    private string _swFilter = "all";
+    private string _swSearch = "";
+
+    private IEnumerable<OpenPortItem> FilteredPorts => (_report?.OpenPorts ?? []).Where(p => _portFilter switch
+    {
+        "action" => p.Recommendation is "Close" or "Restrict to Localhost",
+        "network" => p.Exposure == "Network",
+        _ => true
+    });
+
+    private IEnumerable<InstalledSoftwareItem> FilteredSoftware => (_report?.Software ?? []).Where(s =>
+    {
+        if (_swFilter == "outdated" && !s.IsOutdated) return false;
+        if (_swFilter == "drive" && !string.Equals(s.InstallDrive, _report?.TargetDrive, StringComparison.OrdinalIgnoreCase)) return false;
+        if (!string.IsNullOrWhiteSpace(_swSearch) &&
+            !s.Name.Contains(_swSearch, StringComparison.OrdinalIgnoreCase) &&
+            !(s.Publisher?.Contains(_swSearch, StringComparison.OrdinalIgnoreCase) ?? false))
+            return false;
+        return true;
+    });
+
+    protected override async Task OnInitializedAsync()
+    {
+        var state = await AuthState.GetAuthenticationStateAsync();
+        var role = state.User.FindFirst(System.Security.Claims.ClaimTypes.Role)?.Value;
+        _canRunAudit = role is "SuperAdmin" or "InstitutionAdmin";
+
+        _agents = await Api.GetAgentsAsync() ?? [];
+        _loading = false;
+
+        if (AgentId.HasValue && _agents.Any(a => a.Id == AgentId.Value))
+        {
+            _selectedAgentId = AgentId.Value.ToString();
+            await LoadCachedAsync(AgentId.Value);
+        }
+        else if (_agents.Count == 1)
+        {
+            _selectedAgentId = _agents[0].Id.ToString();
+            await LoadCachedAsync(_agents[0].Id);
+        }
+    }
+
+    private async Task OnAgentChangedAsync(ChangeEventArgs e)
+    {
+        _error = null;
+        _report = null;
+        _selectedAgentId = e.Value?.ToString() ?? "";
+        if (Guid.TryParse(_selectedAgentId, out var id))
+            await LoadCachedAsync(id);
+    }
+
+    private async Task LoadCachedAsync(Guid id)
+    {
+        _report = await Api.GetLatestSystemAuditAsync(id);
+        _scannedAtDisplay = _report != null ? await TZ.FormatAsync(_report.ScannedAtUtc) : "—";
+    }
+
+    private async Task RunAuditAsync()
+    {
+        if (!Guid.TryParse(_selectedAgentId, out var id)) return;
+        _error = null;
+        _running = true;
+        StateHasChanged();
+
+        var (report, err) = await Api.RunSystemAuditAsync(id);
+        _running = false;
+        if (report != null)
+        {
+            _report = report;
+            _scannedAtDisplay = await TZ.FormatAsync(report.ScannedAtUtc);
+        }
+        else _error = err ?? "Audit failed.";
+    }
+
+    private async Task PrintAsync()
+    {
+        try { await JS.InvokeVoidAsync("window.print"); } catch { }
+    }
+
+    private static string ScoreClass(int score) => score switch
+    {
+        >= 80 => "pm-audit-score-good",
+        >= 55 => "pm-audit-score-warn",
+        _ => "pm-audit-score-bad"
+    };
+
+    private static string StatusBadgeClass(string status) => status switch
+    {
+        "Pass" => "pm-badge-connected",
+        "Warn" => "pm-badge-modified",
+        "Fail" => "pm-badge-disconnected",
+        _ => ""
+    };
+
+    private static string RiskBadgeClass(string risk) => risk switch
+    {
+        "Critical" or "High" => "pm-badge-disconnected",
+        "Medium" => "pm-badge-modified",
+        "Low" => "pm-badge-connected",
+        _ => ""
+    };
+}

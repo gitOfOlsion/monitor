@@ -4,7 +4,7 @@
 @inject NavigationManager Nav
 
 <Seo Title="Start a Free Demo | Peripheral Monitor"
-     Description="Create your own Peripheral Monitor institution in seconds and try USB monitoring, live metrics and browser remote desktop on your machines. Free for 15 days."
+     Description="Create your own Peripheral Monitor workspace in seconds and try USB monitoring, security & software audits, live metrics and browser remote desktop on your home, work, or organisation PCs. Free for 15 days."
      Path="/demo" />
 
 <div class="pm-login-wrap">
@@ -12,13 +12,14 @@
         <div class="pm-login-brand">
             <a href="/" class="pm-brand-mark pm-brand-mark-lg"><Icon Name="logo" Size="28" /></a>
             <h1>Try it with your<br />own machines.</h1>
-            <p class="pm-login-tagline">Your own institution and admin account in seconds. No setup, no commitment.</p>
+            <p class="pm-login-tagline">Your own private workspace in seconds — for a home PC, work computer, or an entire team. No setup, no commitment.</p>
         </div>
         <ul class="pm-login-features">
             <li><Icon Name="activity" /> Real-time peripheral and system metrics</li>
-            <li><Icon Name="remote" /> Remote desktop in the browser</li>
+            <li><Icon Name="lock" /> Software, open-port & desktop security audits</li>
+            <li><Icon Name="remote" /> Remote desktop in the browser (no port forwarding)</li>
             <li><Icon Name="file" /> Reports and audit log</li>
-            <li><Icon Name="building" /> Organise devices into groups</li>
+            <li><Icon Name="building" /> Organise personal, work, or team PCs into groups</li>
         </ul>
         <p class="pm-login-footer">
             Your demo runs for <strong>@DemoDays days</strong>. After it ends, sign-in is disabled and the
@@ -44,11 +45,11 @@
                 { <div class="pm-alert pm-alert-error">@_error</div> }
 
                 <div class="pm-field">
-                    <label>Institution name</label>
-                    <input class="pm-input" @bind="_institution" placeholder="e.g. Springfield University" />
+                    <label>Workspace or institution name</label>
+                    <input class="pm-input" @bind="_institution" placeholder="e.g. My Home PCs, Work Setup, or Springfield University" />
                 </div>
                 <div class="pm-field">
-                    <label>Admin username</label>
+                    <label>Username</label>
                     <input class="pm-input" @bind="_username" placeholder="choose a username" autocomplete="username" />
                 </div>
                 <div class="pm-field">
@@ -57,7 +58,7 @@
                 </div>
                 <div class="pm-field">
                     <label>Password</label>
-                    <input class="pm-input" @bind="_password" type="password" placeholder="at least 6 characters" autocomplete="new-password" />
+                    <input class="pm-input" @bind="_password" type="password" placeholder="at least 8 characters, incl. a number" autocomplete="new-password" />
                 </div>
 
                 <div class="pm-field">

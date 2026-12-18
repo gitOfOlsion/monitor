@@ -332,4 +332,84 @@ public sealed class SecurityAndCoreTests
         valueEl.Value = Convert.ToBase64String(raw);
         Assert.ThrowsAny<CryptographicException>(() => decryptor.Decrypt(encrypted.EncryptedElement));
     }
+
+    [Fact]
+    public void SecurityAuditAnalyzer_ClassifiesPortsAndComputesScoreCorrectly()
+    {
+        var loopback = SecurityAuditAnalyzer.ClassifyPort("TCP", "127.0.0.1", 5432, 100, "postgres");
+        Assert.Equal("Localhost", loopback.Exposure);
+        Assert.Equal("Low", loopback.RiskLevel);
+        Assert.Equal("Safe (Local Only)", loopback.Recommendation);
+
+        var smb = SecurityAuditAnalyzer.ClassifyPort("TCP", "0.0.0.0", 445, 4, "System");
+        Assert.Equal("Network", smb.Exposure);
+        Assert.Equal("Critical", smb.RiskLevel);
+        Assert.Equal("Close", smb.Recommendation);
+
+        var rdp = SecurityAuditAnalyzer.ClassifyPort("TCP", "0.0.0.0", 3389, 900, "svchost");
+        Assert.Equal("High", rdp.RiskLevel);
+        Assert.Equal("Close", rdp.Recommendation);
+
+        var dev = SecurityAuditAnalyzer.ClassifyPort("TCP", "0.0.0.0", 8080, 1234, "node");
+        Assert.Equal("Medium", dev.RiskLevel);
+        Assert.Equal("Restrict to Localhost", dev.Recommendation);
+
+        var perfectScore = SecurityAuditAnalyzer.ComputeSecurityScore(
+            [new SecurityCheckItem { Status = "Pass" }],
+            [loopback],
+            outdatedSoftwareCount: 0);
+        Assert.Equal(100, perfectScore);
+
+        var degradedScore = SecurityAuditAnalyzer.ComputeSecurityScore(
+            [new SecurityCheckItem { Status = "Fail" }, new SecurityCheckItem { Status = "Warn" }],
+            [smb, rdp],
+            outdatedSoftwareCount: 3);
+        Assert.InRange(degradedScore, 40, 75);
+    }
+
+    [Fact]
+    public void SystemAuditService_ParsesWingetAndNetstat_AndRunsLiveLocalAudit()
+    {
+        var sampleWinget = """
+            Name                        Id                        Version   Available Source
+            --------------------------------------------------------------------------------
+            Google Chrome               Google.Chrome             120.0.1   131.0.2   winget
+            Git                         Git.Git                   2.44.0    2.47.1    winget
+            2 upgrades available.
+            """;
+        var upgrades = SystemAuditService.ParseWingetUpgrades(sampleWinget);
+        Assert.Equal(2, upgrades.Count);
+        Assert.Equal(("Google Chrome", "120.0.1", "131.0.2"), upgrades[0]);
+        Assert.Equal(("Git", "2.44.0", "2.47.1"), upgrades[1]);
+
+        var sampleNetstat = """
+              Proto  Local Address          Foreign Address        State           PID
+              TCP    0.0.0.0:445            0.0.0.0:0              LISTENING       4
+              TCP    127.0.0.1:5432         0.0.0.0:0              LISTENING       4200
+              TCP    192.168.1.5:50000      1.1.1.1:443            ESTABLISHED     999
+              UDP    0.0.0.0:5355           *:*                                    1200
+            """;
+        var ports = SystemAuditService.ParseWindowsNetstat(sampleNetstat, pid => pid == 4 ? "System" : $"proc-{pid}");
+        Assert.Equal(3, ports.Count); // ESTABLISHED skipped
+        Assert.Contains(ports, p => p.Port == 445 && p.RiskLevel == "Critical");
+        Assert.Contains(ports, p => p.Port == 5432 && p.Exposure == "Localhost");
+        Assert.Contains(ports, p => p.Port == 5355 && p.Protocol == "UDP" && p.RiskLevel == "High");
+    }
+
+    [Fact]
+    public async Task SystemAuditService_LiveAuditCompletesWithRealInventoryAndChecks()
+    {
+        var svc = new SystemAuditService(NullLogger<SystemAuditService>.Instance);
+        var report = await svc.RunAuditAsync("test-cmd-1");
+        Assert.True(report.Success, report.Message);
+        Assert.NotEmpty(report.MachineName);
+        Assert.InRange(report.SecurityScore, 0, 100);
+        Assert.NotEmpty(report.SecurityChecks);
+        Assert.NotEmpty(report.OpenPorts);
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Equal("C:\\", report.TargetDrive);
+            Assert.True(report.TotalSoftwareCount > 0, "Expected installed Windows software to be inventoried.");
+        }
+    }
 }

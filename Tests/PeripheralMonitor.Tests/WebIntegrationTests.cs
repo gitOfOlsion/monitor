@@ -17,6 +17,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using PeripheralMonitor.Shared.Models;
+using PeripheralMonitor.Shared.Security;
 using PeripheralMonitor.Web.Controllers;
 using Xunit;
 
@@ -124,6 +125,31 @@ public sealed class WebIntegrationTests : IAsyncLifetime
                 : Results.StatusCode(403));
         _fakeServer.MapGet("/api/download/{instId:guid}/{target}", (Guid instId, string target) =>
             Results.File(Encoding.UTF8.GetBytes($"FAKE-INSTALLER-{instId}-{target}"), "application/octet-stream", $"setup-{target}.bin"));
+        _fakeServer.MapGet("/api/agents/{id:guid}/audit", (Guid id) =>
+            Results.Ok(new SystemAuditReport
+            {
+                CommandId = "c1",
+                Success = true,
+                MachineName = "HOME-PC",
+                OsDescription = "Microsoft Windows 11 Pro",
+                TargetDrive = "C:\\",
+                DriveTotalGb = 500,
+                DriveFreeGb = 220,
+                SecurityScore = 84,
+                TotalSoftwareCount = 2,
+                OutdatedSoftwareCount = 1,
+                NetworkExposedPorts = 1,
+                RiskyOpenPorts = 1,
+                UpdateCheckPerformed = true,
+                UpdateCheckNote = "Checked via winget — 1 package update(s) available.",
+                Software =
+                [
+                    new InstalledSoftwareItem { Name = "Google Chrome", Version = "120.0", LatestVersion = "131.0", IsOutdated = true, InstallDrive = "C:\\" },
+                    new InstalledSoftwareItem { Name = "7-Zip", Version = "24.08", IsOutdated = false, InstallDrive = "C:\\" }
+                ],
+                OpenPorts = [SecurityAuditAnalyzer.ClassifyPort("TCP", "0.0.0.0", 3389, 1000, "svchost")],
+                SecurityChecks = [new SecurityCheckItem { Category = "Firewall", Title = "Windows Defender Firewall", Status = "Pass", CurrentValue = "Enabled", Recommendation = "Keep enabled" }]
+            }));
 
         await _fakeServer.StartAsync();
         _fakeServerUrl = _fakeServer.Urls.First();
@@ -195,6 +221,12 @@ public sealed class WebIntegrationTests : IAsyncLifetime
         {
             var r = await client.GetAsync(path);
             Assert.Equal(HttpStatusCode.OK, r.StatusCode);
+            if (path == "/")
+            {
+                var html = await r.Content.ReadAsStringAsync();
+                Assert.Contains("personal work PCs", html);
+                Assert.Contains("software audit", html);
+            }
         }
         Assert.Empty(_missingKeyRequests);
     }
@@ -245,7 +277,7 @@ public sealed class WebIntegrationTests : IAsyncLifetime
         string? logoutToken = null;
         foreach (var path in new[]
         {
-            "/dashboard", "/agents", "/events", "/analytics", "/metrics",
+            "/dashboard", "/agents", "/events", "/analytics", "/metrics", "/security-audit",
             "/features", "/reports", "/users", "/audit", "/messages", "/institutions"
         })
         {
@@ -275,7 +307,7 @@ public sealed class WebIntegrationTests : IAsyncLifetime
     {
         using var client = await LoginAsAsync("viewer", "GoodPass1!");
 
-        foreach (var path in new[] { "/dashboard", "/agents", "/events", "/analytics", "/metrics" })
+        foreach (var path in new[] { "/dashboard", "/agents", "/events", "/analytics", "/metrics", "/security-audit" })
         {
             var r = await client.GetAsync(path);
             Assert.Equal(HttpStatusCode.OK, r.StatusCode);

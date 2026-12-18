@@ -145,6 +145,19 @@ public class MonitorHub : Hub
         return Task.CompletedTask;
     }
 
+    /// <summary>Agent reports the result of a Security & Software Audit.</summary>
+    public Task SystemAuditResult(SystemAuditReport report)
+    {
+        var agentId = _connections.GetAgentIdForConnection(Context.ConnectionId);
+        if (!agentId.HasValue) return Task.CompletedTask;
+        _log.LogInformation("System audit {Id} from {Agent}: success={Success} score={Score} apps={Apps} ports={Ports}",
+            report.CommandId, agentId.Value, report.Success, report.SecurityScore, report.TotalSoftwareCount, report.OpenPorts.Count);
+        if (report.Success)
+            _connections.SaveLatestAudit(agentId.Value, report);
+        _connections.CompleteResult(report.CommandId, agentId.Value, report);
+        return Task.CompletedTask;
+    }
+
     public async Task JoinDashboard(string role, string? institutionId)
     {
         if (!IsInternalDashboard)
