@@ -22,11 +22,14 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.IdentityModel.Tokens;
+using PeripheralMonitor.Agent.Services;
 using PeripheralMonitor.Server.Controllers;
 using PeripheralMonitor.Server.Data;
 using PeripheralMonitor.Server.Hubs;
 using PeripheralMonitor.Server.Services;
+using PeripheralMonitor.Shared.Models;
 using PeripheralMonitor.Shared.Security;
 using Xunit;
 
@@ -148,7 +151,11 @@ public sealed class ServerIntegrationTests : IAsyncLifetime
             o.AddFixedWindowLimiter("auth", opt => { opt.PermitLimit = 20; opt.Window = TimeSpan.FromMinutes(1); opt.QueueLimit = 0; });
             o.AddFixedWindowLimiter("public-form", opt => { opt.PermitLimit = 10; opt.Window = TimeSpan.FromMinutes(1); opt.QueueLimit = 0; });
         });
-        builder.Services.AddSignalR();
+        builder.Services.AddSignalR(o =>
+        {
+            o.EnableDetailedErrors = true;
+            o.MaximumReceiveMessageSize = 72L * 1024 * 1024;
+        });
 
         builder.Services.AddSingleton<MetricsService>();
         builder.Services.AddSingleton<AgentService>();
@@ -340,5 +347,62 @@ public sealed class ServerIntegrationTests : IAsyncLifetime
         Assert.Contains("encryptedSecret", xml);
         Assert.Contains(nameof(AesGcmXmlDecryptor), xml);
         Assert.DoesNotContain("<masterKey>", xml);
+    }
+
+    [Fact]
+    public async Task MonitorHub_SystemAuditRoundTrip_WorksEndToEndAndChecksCapabilities()
+    {
+        var connections = _app!.Services.GetRequiredService<AgentConnectionRegistry>();
+        var hubCtx = _app.Services.GetRequiredService<IHubContext<MonitorHub>>();
+
+        // 1. Old agent without capabilities -> HasCapability must be false (avoids 60s timeout)
+        var oldAgentId = Guid.NewGuid();
+        connections.Register(oldAgentId, "old-conn");
+        connections.SetCapabilities(oldAgentId, null);
+        Assert.False(connections.HasCapability(oldAgentId, FeatureCatalog.SecurityAudit));
+        connections.Unregister("old-conn");
+
+        // 2. Live SignalR round-trip: Server sends RunSystemAudit -> Agent runs SystemAuditService -> Server receives & caches report
+        var agentId = Guid.NewGuid();
+        var agentJwt = JwtHelper.GenerateAgentToken("AUDIT-PC", "AA:BB:CC:DD:EE:01", InstA, JwtSecret);
+        var auditSvc = new SystemAuditService(NullLogger<SystemAuditService>.Instance);
+
+        await using var agentHub = new HubConnectionBuilder()
+            .WithUrl(_baseUrl + "/monitor", o => o.AccessTokenProvider = () => Task.FromResult<string?>(agentJwt))
+            .Build();
+
+        Exception? handlerEx = null;
+        agentHub.On<string>("RunSystemAudit", cmdId =>
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var rep = await auditSvc.RunAuditAsync(cmdId);
+                    await agentHub.SendAsync("SystemAuditResult", rep);
+                }
+                catch (Exception ex) { handlerEx = ex; }
+            });
+        });
+
+        await agentHub.StartAsync();
+        Assert.NotNull(agentHub.ConnectionId);
+
+        connections.Register(agentId, agentHub.ConnectionId!);
+        connections.SetCapabilities(agentId, [FeatureCatalog.SecurityAudit]);
+        Assert.True(connections.HasCapability(agentId, FeatureCatalog.SecurityAudit));
+
+        var commandId = Guid.NewGuid().ToString("N");
+        var waitTask = connections.WaitForResult<SystemAuditReport>(commandId, agentId, TimeSpan.FromSeconds(30),
+            () => new SystemAuditReport { CommandId = commandId, Success = false, Message = $"Timed out (handlerEx={handlerEx})" });
+
+        await hubCtx.Clients.Client(agentHub.ConnectionId!).SendAsync("RunSystemAudit", commandId);
+        var report = await waitTask;
+
+        Assert.True(report.Success, report.Message);
+        Assert.Equal(commandId, report.CommandId);
+        Assert.NotEmpty(report.SecurityChecks);
+        Assert.NotEmpty(report.OpenPorts);
+        Assert.Same(report, connections.GetLatestAudit(agentId));
     }
 }

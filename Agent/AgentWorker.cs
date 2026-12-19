@@ -563,7 +563,8 @@ public class AgentWorker : BackgroundService
         await _hub.SendAsync("AgentHeartbeat",
             new HeartbeatPayload(_machineName, _macAddress, _institutionId, _platform.ToString(),
                 DateTime.UtcNow, snap.Count, loggedInUser, cpu, cores, ramMb, disk,
-                cpuPct, ramPct, diskPct, ramUsedMb, diskActive, netKbps), ct);
+                cpuPct, ramPct, diskPct, ramUsedMb, diskActive, netKbps,
+                Capabilities: [FeatureCatalog.SecurityAudit]), ct);
         await FlushPendingEventsAsync();
     }
 
@@ -766,12 +767,20 @@ public class AgentWorker : BackgroundService
             catch (Exception ex) { _log.LogWarning(ex, "Failed to send folder listing"); }
         });
 
-        _hub.On<string>("RunSystemAudit", async commandId =>
+        _hub.On<string>("RunSystemAudit", commandId =>
         {
-            _log.LogInformation("Running Security & Software Audit {Id}", commandId);
-            var report = await _audit.RunAuditAsync(commandId);
-            try { await _hub!.SendAsync("SystemAuditResult", report); }
-            catch (Exception ex) { _log.LogWarning(ex, "Failed to send system audit result"); }
+            // Offload to thread pool so a multi-second audit never blocks the SignalR receive loop.
+            _ = Task.Run(async () =>
+            {
+                _log.LogInformation("Running Security & Software Audit {Id}", commandId);
+                var report = await _audit.RunAuditAsync(commandId);
+                try
+                {
+                    if (_hub != null)
+                        await _hub.SendAsync("SystemAuditResult", report);
+                }
+                catch (Exception ex) { _log.LogWarning(ex, "Failed to send system audit result"); }
+            });
         });
 
         // Remote desktop tunnel: server asks us to connect to our own local RDP/VNC port

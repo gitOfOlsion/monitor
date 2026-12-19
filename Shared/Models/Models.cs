@@ -30,7 +30,8 @@ public record HeartbeatPayload(
     double?       DiskPercent  = null,   // system-disk SPACE used 0-100
     long?         RamUsedMb    = null,   // live RAM used in MB (for display)
     double?       DiskActivePercent = null, // live disk ACTIVITY 0-100 (Task Manager "Disk %")
-    double?       NetworkKbps  = null    // live network throughput in KB/s (all adapters)
+    double?       NetworkKbps  = null,   // live network throughput in KB/s (all adapters)
+    string[]?     Capabilities = null    // advertised agent features, e.g. ["security-audit"]
 );
 
 public record DeviceChangedPayload(

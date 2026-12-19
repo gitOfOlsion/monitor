@@ -18,11 +18,25 @@ public class AgentConnectionRegistry
     private readonly ConcurrentDictionary<string, Guid> _connectionToAgent = new();
     private readonly ConcurrentDictionary<string, PendingEntry> _pending = new();
     private readonly ConcurrentDictionary<Guid, SystemAuditReport> _latestAudits = new();
+    private readonly ConcurrentDictionary<Guid, HashSet<string>> _capabilities = new();
 
     public void SaveLatestAudit(Guid agentId, SystemAuditReport report) => _latestAudits[agentId] = report;
 
     public SystemAuditReport? GetLatestAudit(Guid agentId) =>
         _latestAudits.TryGetValue(agentId, out var r) ? r : null;
+
+    public void SetCapabilities(Guid agentId, IEnumerable<string>? capabilities)
+    {
+        if (capabilities == null)
+        {
+            _capabilities.TryRemove(agentId, out _);
+            return;
+        }
+        _capabilities[agentId] = new HashSet<string>(capabilities, StringComparer.OrdinalIgnoreCase);
+    }
+
+    public bool HasCapability(Guid agentId, string capability) =>
+        _capabilities.TryGetValue(agentId, out var set) && set.Contains(capability);
 
     public void Register(Guid agentId, string connectionId)
     {
@@ -39,7 +53,8 @@ public class AgentConnectionRegistry
         {
             // Only remove the agent->connection entry if it still points to THIS connection.
             // Prevents a delayed disconnect of an old connection from evicting a newer reconnect.
-            _agentToConnection.TryRemove(new KeyValuePair<Guid, string>(agentId, connectionId));
+            if (_agentToConnection.TryRemove(new KeyValuePair<Guid, string>(agentId, connectionId)))
+                _capabilities.TryRemove(agentId, out _);
         }
     }
 

@@ -396,6 +396,11 @@ public class AgentsController : ScopedController
 
         var connectionId = _connections.GetConnectionId(id);
         if (connectionId == null) return BadRequest(new { error = "Agent is offline" });
+        if (!_connections.HasCapability(id, FeatureCatalog.SecurityAudit))
+            return BadRequest(new
+            {
+                error = $"The agent on {agent.MachineName} is running an older version that does not support Security & Software Audit yet. Download and reinstall the latest agent from Workspaces → Download Agent."
+            });
 
         var commandId = Guid.NewGuid().ToString("N");
         var waitTask = _connections.WaitForResult<SystemAuditReport>(commandId, id, TimeSpan.FromSeconds(60),

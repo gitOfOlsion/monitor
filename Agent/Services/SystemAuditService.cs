@@ -36,7 +36,11 @@ public sealed class SystemAuditService
             // 1. Disk space on target system partition
             PopulateDriveInfo(report);
 
-            // 2. Installed software + available updates
+            // 2 & 3. Run software inventory/updates and open-port scan concurrently
+            var portsTask = OperatingSystem.IsWindows()
+                ? ScanWindowsPortsAsync(ct)
+                : ScanLinuxPortsAsync(ct);
+
             if (OperatingSystem.IsWindows())
             {
                 report.Software = ReadWindowsInstalledSoftware();
@@ -59,10 +63,7 @@ public sealed class SystemAuditService
             report.TotalSoftwareCount = report.Software.Count;
             report.OutdatedSoftwareCount = report.Software.Count(s => s.IsOutdated);
 
-            // 3. Open listening ports + security classification
-            report.OpenPorts = OperatingSystem.IsWindows()
-                ? await ScanWindowsPortsAsync(ct)
-                : await ScanLinuxPortsAsync(ct);
+            report.OpenPorts = await portsTask;
 
             report.OpenPorts = report.OpenPorts
                 .OrderBy(p => RiskOrder(p.RiskLevel))
@@ -222,8 +223,8 @@ public sealed class SystemAuditService
 
         var (ok, stdout, stderr) = await RunCommandAsync(
             wingetPath,
-            "upgrade --accept-source-agreements --disable-interactivity",
-            TimeSpan.FromSeconds(25),
+            "upgrade --source winget --accept-source-agreements --disable-interactivity",
+            TimeSpan.FromSeconds(15),
             ct);
 
         if (!ok && string.IsNullOrWhiteSpace(stdout))
@@ -854,17 +855,24 @@ public sealed class SystemAuditService
                     Arguments = args,
                     UseShellExecute = false,
                     CreateNoWindow = true,
+                    RedirectStandardInput = true,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
+                    StandardOutputEncoding = System.Text.Encoding.UTF8,
+                    StandardErrorEncoding = System.Text.Encoding.UTF8,
                 }
             };
             if (!p.Start()) return (false, "", "Failed to start process");
 
-            var outTask = p.StandardOutput.ReadToEndAsync(ct);
-            var errTask = p.StandardError.ReadToEndAsync(ct);
+            // Close stdin immediately so CLI tools (e.g. winget in Session 0) cannot hang on prompts.
+            try { p.StandardInput.Close(); } catch { }
 
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(timeout);
+
+            var outTask = p.StandardOutput.ReadToEndAsync(cts.Token);
+            var errTask = p.StandardError.ReadToEndAsync(cts.Token);
+
             try
             {
                 await p.WaitForExitAsync(cts.Token);
@@ -875,8 +883,16 @@ public sealed class SystemAuditService
                 return (false, "", "Timed out");
             }
 
-            var stdout = await outTask;
-            var stderr = await errTask;
+            // Guard pipe drain in case a detached grandchild inherited stdout/stderr handles.
+            string stdout = "", stderr = "";
+            try
+            {
+                using var drainCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                stdout = await outTask.WaitAsync(drainCts.Token);
+                stderr = await errTask.WaitAsync(drainCts.Token);
+            }
+            catch { /* use whatever completed before drain timeout */ }
+
             return (p.ExitCode == 0 || !string.IsNullOrWhiteSpace(stdout), stdout, stderr);
         }
         catch (Exception ex)

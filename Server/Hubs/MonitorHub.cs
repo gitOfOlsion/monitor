@@ -47,6 +47,7 @@ public class MonitorHub : Hub
         // Detect a new/changed connection for this agent → (re)push its policy once.
         var wasNewConnection = _connections.GetConnectionId(agentId) != Context.ConnectionId;
         _connections.Register(agentId, Context.ConnectionId);
+        _connections.SetCapabilities(agentId, sanitized.Capabilities);
         _metrics.Record(agentId, sanitized.CpuPercent, sanitized.RamPercent, sanitized.DiskPercent, sanitized.RamUsedMb,
                         sanitized.DiskActivePercent, sanitized.NetworkKbps);
 
