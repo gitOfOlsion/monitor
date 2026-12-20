@@ -1,6 +1,6 @@
 # Peripheral Monitor
 
-> Centralised, real-time peripheral and endpoint monitoring across multiple institutions — with browser-based remote desktop, live system metrics, application control, and reporting.
+> Centralised, real-time peripheral, PC security, and endpoint monitoring for personal home/work PCs and multi-institution fleets — with browser-based remote desktop, installed software & open-port audits, live system metrics, application control, and reporting.
 
 ![.NET](https://img.shields.io/badge/.NET-10.0-purple)
 ![Platform](https://img.shields.io/badge/agent-Windows%20%7C%20Linux-blue)
@@ -10,7 +10,7 @@
 
 ## Overview
 
-Peripheral Monitor is a multi-tenant device monitoring platform. A lightweight **Agent** runs as a service on each monitored machine and reports peripheral connect/disconnect events, live system metrics, and the logged-in user to a central **Server** over a persistent SignalR connection. Administrators use a web **Dashboard** to view devices, approve agents, open browser-based remote desktop sessions, manage per-institution/per-device features, and generate reports.
+Peripheral Monitor is a multi-tenant device monitoring and remote-access platform built for both **individuals** (home PCs, personal laptops, remote work computers) and **organisations** (schools, universities, companies, hospitals). A lightweight **Agent** runs as a service on each monitored machine and reports peripheral connect/disconnect events, live system metrics, security & software audits, and the logged-in user to a central **Server** over a persistent outbound SignalR connection. Users and administrators open a web **Dashboard** to view devices, approve agents, run `C:\` / system software & open-port audits, open browser-based remote desktop sessions, manage per-workspace/per-device features, and generate reports.
 
 The platform runs as a set of Docker containers orchestrated with Docker Compose, behind a single Caddy reverse proxy.
 
@@ -22,26 +22,29 @@ The system is split into independently deployed tiers. **The web tier never touc
 
 ```
                           Browser (desktop / mobile)
-                                    │  HTTPS
+                                    │  HTTPS (TLS 1.2/1.3)
                           ┌─────────▼──────────┐
-                          │   Caddy (pm_caddy) │   reverse proxy + TLS
+                          │   Caddy (pm_caddy) │   reverse proxy + auto-TLS
+                          │  (/api & /seq 404) │
                           └───┬───────────┬────┘
-             /  /api  /monitor           │  /remote/*   /seq/*
-        ┌────────────▼─────────┐   ┌─────▼──────┐  ┌──────▼──────┐
-        │  Web  (pm_web :5001) │   │ Guacamole  │  │  Seq (logs) │
-        │  Blazor Server       │   │ (web RDP)  │  └─────────────┘
-        └────────────┬─────────┘   └─────┬──────┘
-                     │ HTTP (ServerApiClient)  │ RDP over tunnel
-        ┌────────────▼──────────────────────────────┐
-        │        Server (pm_server :5000)            │
-        │  REST API · MonitorHub (SignalR) ·         │
-        │  Metrics · Features · Auth · Reporting     │
-        └───────┬───────────────────────────┬────────┘
-                │ EF Core                    │ SignalR (reverse tunnel)
-        ┌───────▼────────┐          ┌────────▼─────────────────┐
-        │ PostgreSQL     │          │  Agents (Windows/Linux)   │
-        │ (pm_db)        │          │  behind NAT, no inbound   │
-        └────────────────┘          └───────────────────────────┘
+             /  /download/*  │           │  /remote/*      /monitor (WSS)
+        ┌────────────▼─────────┐   ┌─────▼──────┐               │
+        │  Web  (pm_web :5001) │   │ Guacamole  │               │
+        │  Blazor Server       │   │ (web RDP)  │               │
+        └────────────┬─────────┘   └─────┬──────┘               │
+                     │ HTTP + X-Internal-Key   │ RDP over tunnel│
+        ┌────────────▼─────────────────────────▼────────────────▼──┐
+        │             Server (pm_server :5000)                     │
+        │  Internal REST API · MonitorHub (SignalR) ·              │
+        │  TunnelManager · Metrics · Features · Auth · Reporting   │
+        └───────┬──────────────────────────┬───────────────────────┘
+                │ EF Core                  │ SignalR (outbound WSS tunnel)
+        ┌───────▼────────┐        ┌────────▼──────────────────┐
+        │ PostgreSQL     │        │  Agents (Windows / Linux) │
+        │ (pm_db)        │        │  behind NAT, 0 inbound    │
+        └────────────────┘        │  ports · 127.0.0.1 only   │
+                                  └───────────────────────────┘
+        (pm_seq runs on the internal Docker network only; never exposed publicly)
 ```
 
 ### Containers
@@ -62,9 +65,10 @@ The system is split into independently deployed tiers. **The web tier never touc
 - **Real-time peripheral tracking** — USB, keyboard, mouse, audio, HID, Bluetooth, storage, display and more, with a durable event history that survives agent restarts and reconnects.
 - **Live system metrics** — per-device CPU, RAM, disk activity and network throughput, sampled from Windows performance counters (Task-Manager-equivalent) with live gauges and sparklines, organised by institution.
 - **Logged-in user visibility** — the agent runs as LocalSystem and uses the Windows Terminal Services API to report the interactive user on each machine.
-- **Browser-based remote desktop** — RDP through Apache Guacamole over a reverse SignalR tunnel, so agents behind NAT need no inbound ports.
-- **Multi-tenant** — SuperAdmin sees everything; InstitutionAdmin sees only their own institution; Viewers are read-only.
-- **Feature management (SuperAdmin)** — turn features (File Share, Remote Desktop, Restart/Shutdown, Reports, Application Control) on or off per institution or per device, with a two-tier override model (device → institution → default).
+- **Security & software audit** — scan installed applications and versions (`C:\` / Windows Uninstall registry + `winget` update checks; `dpkg`/`rpm` + `apt` on Linux), inspect every listening TCP/UDP port with close/restrict/keep recommendations, and score desktop PC security best practices (Firewall, Defender, UAC, SMBv1, RDP/NLA, BitLocker, auto-updates, disk space) in a printable report.
+- **Browser-based remote desktop** — RDP/VNC through Apache Guacamole over an outbound reverse SignalR tunnel, so agents behind home routers or corporate NAT need zero inbound ports.
+- **Personal workspaces & multi-tenant** — works equally well for a single user's home/work PCs or multi-institution deployments; SuperAdmin sees everything, workspace/institution admins see only their own machines, and Viewers are read-only.
+- **Feature management (SuperAdmin)** — turn features (File Share, Remote Desktop, Restart/Shutdown, Security & Software Audit, Reports, Application Control) on or off per workspace/institution or per device, with a two-tier override model (device → workspace/institution → default).
 - **Application Control** — a block model that prevents the logged-in user from running disallowed file types / applications on the device (Windows enforcement via a SYSTEM process watcher; clean removal when disabled).
 - **Reporting** — filter device events by institution, device, date range, category, event type and user, then print or save to PDF from the browser. Gated as a feature and hidden until enabled.
 - **File share** — upload, download and delete files in a per-device shared folder.
@@ -176,9 +180,33 @@ The agent writes every event to two JSONL files under `C:\ProgramData\Peripheral
 
 On Windows the agent reads `Win32_PerfFormattedData_*` performance counters (the same source Task Manager uses) for CPU, disk activity and network throughput, plus memory from the OS. The server keeps a short rolling window per device to drive the live gauges and sparklines on the Metrics dashboard, which groups devices by institution.
 
-### Remote desktop without inbound ports
+### How the connection works (and how it compares to a VPN or Cloudflare Tunnel)
 
-Agents hold an outbound SignalR connection to the server. Remote desktop traffic is tunnelled back over that connection to Guacamole, so machines behind NAT/firewalls need no inbound rules.
+Peripheral Monitor is **not a traditional VPN** — it uses an **application-layer outbound reverse tunnel over HTTPS/WebSockets (TLS)**, very similar in concept to **Cloudflare Tunnel (`cloudflared`)** or SSH reverse port forwarding (`ssh -R`), except self-hosted on your own server and locked to a single allowlisted localhost port.
+
+#### Connection paths
+
+1. **Agent PC → Server (`monitorhubs.net`)**
+   - The agent initiates an **outbound-only WSS (WebSocket over TLS 1.2/1.3)** connection on port `443` to Caddy, authenticated with a signed **HS256 JWT** scoped to a single workspace/institution (`MonitorHub`).
+   - **Zero inbound ports** are opened on your home router, corporate firewall, or PC.
+2. **Browser → Server (`monitorhubs.net`)**
+   - Browsers connect over **HTTPS** with signed `Secure`, `SameSite=Lax` auth cookies, CSRF antiforgery tokens, and AES-256-GCM encrypted DataProtection keys.
+   - Internal `pm_web ↔ pm_server` API traffic stays on the private Docker `internal` network and requires a constant-time verified `X-Internal-Key` header; `/api/*` and `/seq/*` return `404` on the public internet.
+3. **Remote Desktop data path**
+   - `Browser` ↔ *(HTTPS/WSS)* ↔ `Caddy` ↔ `Guacamole` ↔ *(Docker internal bridge)* ↔ `pm_server` (`TunnelManager`) ↔ *(WSS/SignalR)* ↔ `Agent` (`TunnelClient`) ↔ *(`127.0.0.1:3389` loopback only)* ↔ `Windows RDP` (or `127.0.0.1:5900`/`22` on Linux).
+   - `TunnelClient` enforces a strict platform port allowlist (`3389` on Windows; `5900`/`22` on Linux) and connects **only to `127.0.0.1`**, so the tunnel cannot be abused to reach arbitrary ports or pivot to other devices on the LAN.
+
+#### Comparison: VPN vs. Cloudflare Tunnel vs. Peripheral Monitor
+
+| Aspect | Traditional VPN (WireGuard / OpenVPN) | Cloudflare Tunnel (`cloudflared`) | Peripheral Monitor Reverse Tunnel |
+|---|---|---|---|
+| **Network layer** | Layer 3 (virtual NIC + IP routing) | Layer 7 (outbound TLS/QUIC tunnel) | Layer 7 (outbound HTTPS/WSS tunnel) |
+| **Inbound ports on PC / router** | Often requires a public UDP port or relay | **None** (outbound 443/7844 only) | **None** (outbound 443 only) |
+| **LAN exposure** | Can expose the entire subnet if misconfigured | Scoped to configured internal host/ports | **None** — hard-locked to `127.0.0.1` allowlisted port on that single PC |
+| **Trust / traffic broker** | Peer-to-peer encrypted (WireGuard) | Cloudflare terminates TLS at its edge | **Self-hosted** — your own VPS terminates TLS (no third-party cloud edge) |
+| **Remote desktop client needed** | Yes (RDP/VNC client + VPN client) | Separate app or browser proxy | **No** — clientless RDP/VNC directly in the browser |
+
+For home PCs, remote work laptops, and institutional labs, this design eliminates the #1 Windows attack vector (**direct internet-exposed RDP on port 3389**) and prevents LAN lateral movement while keeping all traffic on infrastructure you own.
 
 ### Feature flags
 
@@ -202,10 +230,12 @@ Get-Content "C:\PeripheralMonitor\logs\agent-$(Get-Date -Format 'yyyyMMdd').log"
 
 ## Security notes
 
-- The agent runs as **LocalSystem** on Windows — required for Terminal Services session queries and Application Control enforcement.
-- Remote desktop credentials are stored encrypted.
-- Change all seeded credentials before production use, and deploy behind HTTPS (Caddy provisions this automatically when a domain is configured).
-- Feature enforcement is server-side; disabling a feature blocks its endpoints regardless of the client.
+- **Your VPS is the trust root**: Because TLS terminates at Caddy and `pm_server` relays SignalR and Guacamole traffic, anyone with root SSH access to the VPS (or `JWT_SECRET` / `SuperAdmin` credentials) controls connected machines. Harden the VPS with SSH key-only auth, disabled root password login, `ufw` allowing only `22/80/443`, and unattended OS security updates.
+- **Privileged agent (`LocalSystem` / `root`)**: Required on Windows for Terminal Services session queries, registry/BitLocker security audits, and Application Control enforcement. Protect dashboard accounts with strong passwords; adding TOTP 2FA is recommended for production deployments.
+- **Encrypted secrets at rest**: Stored RDP credentials and ASP.NET Core DataProtection key rings are encrypted with **AES-256-GCM** (never stored in plaintext).
+- **Internal-only API & logs**: Caddy blocks `/api/*` and `/seq/*` publicly (`404`); `pm_web` authenticates every internal server call with `X-Internal-Key`, and `pm_seq` runs exclusively on the private Docker `internal` network.
+- **Revoking a lost or compromised PC**: Agent JWTs are stored in `appsettings.local.json` (protected by filesystem ACLs). If a machine is lost or compromised, immediately **Reject** or **Delete** it in the dashboard.
+- **Server-side enforcement**: Feature flags, workspace/institution tenant isolation, and role checks (`SuperAdmin` / `InstitutionAdmin` / `Viewer`) are enforced server-side on every endpoint. Change all seeded credentials before production use.
 
 ---
 
