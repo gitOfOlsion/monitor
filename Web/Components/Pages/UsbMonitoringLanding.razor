@@ -1,0 +1,112 @@
+@page "/usb-monitoring"
+@layout PeripheralMonitor.Web.Components.Layout.EmptyLayout
+@using Microsoft.AspNetCore.Authorization
+@attribute [AllowAnonymous]
+@inject IConfiguration Config
+
+<Seo Title="USB & Peripheral Device Monitoring for Windows & Linux | Peripheral Monitor"
+     SocialTitle="Real-Time USB Drive, Keyboard & Peripheral Monitoring Across Windows & Linux"
+     Description="Track USB flash drives, external storage, keyboards, mice, headsets, Bluetooth and displays in real time on Windows and Linux PCs with durable offline event history and PDF reports."
+     Path="/usb-monitoring" JsonLd="_jsonLd" />
+
+<PublicChrome>
+    <article class="pm-seo-page">
+        <section class="pm-seo-hero">
+            <div class="pm-services-inner">
+                <p class="pm-seo-crumb"><a href="/">Home</a> / USB &amp; Peripheral Monitoring</p>
+                <h1>Real-Time USB &amp; Peripheral Monitoring for <em>Windows &amp; Linux.</em></h1>
+                <p class="pm-hero-sub">
+                    Know the exact moment a USB storage drive, keyboard, mouse, headset, camera, or Bluetooth adapter is plugged in or removed — along with who is signed in and a tamper-resistant event log that survives restarts and offline periods.
+                </p>
+                <div class="pm-hero-cta">
+                    <a href="/demo" class="pm-btn pm-btn-primary pm-btn-lg">Try USB monitoring free <Icon Name="arrow" Size="17" /></a>
+                    <a href="/pc-security-audit" class="pm-hero-link">Explore PC Security Audits →</a>
+                </div>
+            </div>
+        </section>
+
+        <section class="pm-services">
+            <div class="pm-services-inner">
+                <h2>Built for visibility on personal PCs, labs, and sensitive workstations</h2>
+                <div class="pm-audience-grid">
+                    <div class="pm-audience">
+                        <h3>Every major peripheral category</h3>
+                        <p>Tracks USB storage drives, keyboards, mice, audio headsets, HID devices, Bluetooth adapters, printers, cameras, serial/COM ports, and external displays.</p>
+                    </div>
+                    <div class="pm-audience">
+                        <h3>Durable offline event delivery</h3>
+                        <p>Every connect and disconnect is persisted locally to a JSONL outbox and append-only history with a unique GUID — if a PC goes offline or reboots, zero events are lost or duplicated when it reconnects.</p>
+                    </div>
+                    <div class="pm-audience">
+                        <h3>Interactive user attribution</h3>
+                        <p>On Windows, the LocalSystem service queries Terminal Services sessions to show exactly which user account was logged in when a USB drive was connected.</p>
+                    </div>
+                    <div class="pm-audience">
+                        <h3>Filtered PDF &amp; audit reporting</h3>
+                        <p>Filter peripheral history by workspace, machine, user, category, or date range and export clean printable PDF reports for compliance or incident review.</p>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section class="pm-steps-section">
+            <div class="pm-services-inner pm-faq-inner">
+                <h2>Frequently asked questions</h2>
+                <div class="pm-faq">
+                    @foreach (var f in _faq)
+                    {
+                        <details class="pm-faq-item" open>
+                            <summary>@f.Q</summary>
+                            <p>@f.A</p>
+                        </details>
+                    }
+                </div>
+            </div>
+        </section>
+    </article>
+</PublicChrome>
+
+@code {
+    private record Faq(string Q, string A);
+    private readonly Faq[] _faq =
+    {
+        new("Does Peripheral Monitor lose USB events if a PC is offline?",
+            "No. The agent buffers events in a local durable JSONL outbox and syncs them automatically with GUID deduplication as soon as connectivity returns."),
+        new("How does it detect devices on Windows and Linux?",
+            "On Windows it listens to WMI / PnP hardware arrival and removal events as a background Windows service; on Linux it integrates with udev / sysfs via a systemd service."),
+        new("Can I combine USB monitoring with application blocking?",
+            "Yes. Application Control lets administrators block disallowed extensions or application patterns (such as games or unauthorized installers) directly on managed machines."),
+    };
+
+    private Dictionary<string, object> _jsonLd = new();
+
+    protected override void OnInitialized()
+    {
+        var site = SiteUrl.Base(Config);
+        _jsonLd = new()
+        {
+            ["@context"] = "https://schema.org",
+            ["@graph"] = new object[]
+            {
+                new Dictionary<string, object>
+                {
+                    ["@type"] = "BreadcrumbList",
+                    ["itemListElement"] = new object[]
+                    {
+                        new Dictionary<string, object> { ["@type"] = "ListItem", ["position"] = 1, ["name"] = "Home", ["item"] = site + "/" },
+                        new Dictionary<string, object> { ["@type"] = "ListItem", ["position"] = 2, ["name"] = "USB & Peripheral Monitoring", ["item"] = site + "/usb-monitoring" },
+                    },
+                },
+                new Dictionary<string, object>
+                {
+                    ["@type"] = "FAQPage",
+                    ["mainEntity"] = _faq.Select(f => new Dictionary<string, object>
+                    {
+                        ["@type"] = "Question", ["name"] = f.Q,
+                        ["acceptedAnswer"] = new Dictionary<string, object> { ["@type"] = "Answer", ["text"] = f.A },
+                    }).ToArray(),
+                },
+            },
+        };
+    }
+}

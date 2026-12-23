@@ -22,12 +22,17 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" />
-    <link rel="stylesheet" href="app.css?v=15" />
+    <link rel="stylesheet" href="app.css?v=16" />
     <HeadOutlet @rendermode="RenderMode.InteractiveServer" />
 </head>
 <body>
     <Routes @rendermode="RenderMode.InteractiveServer" />
     <script src="_framework/blazor.web.js"></script>
     <script src="js/app.js"></script>
+    @* Optional privacy-friendly Cloudflare Web Analytics (no cookies). Set CLOUDFLARE_ANALYTICS_TOKEN in .env. *@
+    @if (Config["CloudflareAnalyticsToken"] is { Length: > 0 } cfToken)
+    {
+        <script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='@($"{{\"token\": \"{cfToken}\"}}")'></script>
+    }
 </body>
 </html>

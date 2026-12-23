@@ -1,0 +1,112 @@
+@page "/pc-security-audit"
+@layout PeripheralMonitor.Web.Components.Layout.EmptyLayout
+@using Microsoft.AspNetCore.Authorization
+@attribute [AllowAnonymous]
+@inject IConfiguration Config
+
+<Seo Title="PC Security & Software Audit: Installed Apps, Updates & Open Ports | Peripheral Monitor"
+     SocialTitle="Audit C:\ Installed Software, Outdated Versions & Open Ports on Windows & Linux"
+     Description="Run one-click security and software audits on any Windows or Linux PC: inventory C:\ apps, detect outdated versions via winget/apt, inspect open TCP/UDP ports with close/keep advice, and score desktop hardening."
+     Path="/pc-security-audit" JsonLd="_jsonLd" />
+
+<PublicChrome>
+    <article class="pm-seo-page">
+        <section class="pm-seo-hero">
+            <div class="pm-services-inner">
+                <p class="pm-seo-crumb"><a href="/">Home</a> / PC Security &amp; Software Audit</p>
+                <h1>Audit Installed Software, Updates &amp; Open Ports — <em>In One Click.</em></h1>
+                <p class="pm-hero-sub">
+                    Check what is installed on your <code>C:\</code> drive (or Linux root), see which applications are outdated, inspect every listening TCP and UDP port with clear close-or-keep security recommendations, and review desktop PC hardening best practices.
+                </p>
+                <div class="pm-hero-cta">
+                    <a href="/demo" class="pm-btn pm-btn-primary pm-btn-lg">Try PC Security Audit <Icon Name="arrow" Size="17" /></a>
+                    <a href="/architecture-security" class="pm-hero-link">See our connection security model →</a>
+                </div>
+            </div>
+        </section>
+
+        <section class="pm-services">
+            <div class="pm-services-inner">
+                <h2>What every PC Security &amp; Software Audit checks</h2>
+                <div class="pm-audience-grid">
+                    <div class="pm-audience">
+                        <h3>Installed software &amp; outdated version check</h3>
+                        <p>Inventories 64-bit, 32-bit, and per-user Windows Uninstall hives (with drive/location on <code>C:\</code>) and checks available updates via <code>winget</code>. On Linux, audits <code>dpkg</code>/<code>rpm</code> packages and <code>apt</code> upgrades.</p>
+                    </div>
+                    <div class="pm-audience">
+                        <h3>Open TCP/UDP port risk analysis</h3>
+                        <p>Lists every listening port with owning process and PID, distinguishes <strong>Localhost-only</strong> vs <strong>Network-exposed</strong> listeners, and flags risky ports (SMB 445, RDP 3389, NetBIOS, Telnet, WinRM, LLMNR, exposed databases, and dev servers) with clear Close / Restrict / Keep guidance.</p>
+                    </div>
+                    <div class="pm-audience">
+                        <h3>Desktop PC hardening best practices</h3>
+                        <p>Checks Windows Defender Firewall (Domain, Private &amp; Public profiles), Defender real-time antivirus, UAC, legacy SMBv1, RDP &amp; NLA, Automatic Updates, BitLocker encryption on <code>C:\</code>, and system partition free space (UFW and SSH root login on Linux).</p>
+                    </div>
+                    <div class="pm-audience">
+                        <h3>0–100 security score &amp; printable PDF</h3>
+                        <p>Generates an instant 0–100 security posture score and a structured report you can filter by outdated apps or risky network ports and print or save directly as a PDF.</p>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section class="pm-steps-section">
+            <div class="pm-services-inner pm-faq-inner">
+                <h2>Frequently asked questions</h2>
+                <div class="pm-faq">
+                    @foreach (var f in _faq)
+                    {
+                        <details class="pm-faq-item" open>
+                            <summary>@f.Q</summary>
+                            <p>@f.A</p>
+                        </details>
+                    }
+                </div>
+            </div>
+        </section>
+    </article>
+</PublicChrome>
+
+@code {
+    private record Faq(string Q, string A);
+    private readonly Faq[] _faq =
+    {
+        new("Which open ports should normally be closed on a Windows desktop PC?",
+            "On a typical personal or office desktop, legacy and lateral-movement ports like Telnet (23), FTP (21), NetBIOS (137–139), SMB (445) on untrusted networks, direct RDP (3389), WinRM (5985/5986), LLMNR (5355), and databases listening on 0.0.0.0 should be closed or restricted to 127.0.0.1."),
+        new("How does Peripheral Monitor check whether installed software is up to date?",
+            "On Windows, the agent matches installed registry software against winget upgrade availability; on Debian/Ubuntu Linux it checks apt upgradable packages."),
+        new("Can I export the security audit report?",
+            "Yes. Every audit report includes a built-in Print / Save PDF button with clean print formatting for personal records, client handovers, or IT compliance."),
+    };
+
+    private Dictionary<string, object> _jsonLd = new();
+
+    protected override void OnInitialized()
+    {
+        var site = SiteUrl.Base(Config);
+        _jsonLd = new()
+        {
+            ["@context"] = "https://schema.org",
+            ["@graph"] = new object[]
+            {
+                new Dictionary<string, object>
+                {
+                    ["@type"] = "BreadcrumbList",
+                    ["itemListElement"] = new object[]
+                    {
+                        new Dictionary<string, object> { ["@type"] = "ListItem", ["position"] = 1, ["name"] = "Home", ["item"] = site + "/" },
+                        new Dictionary<string, object> { ["@type"] = "ListItem", ["position"] = 2, ["name"] = "PC Security & Software Audit", ["item"] = site + "/pc-security-audit" },
+                    },
+                },
+                new Dictionary<string, object>
+                {
+                    ["@type"] = "FAQPage",
+                    ["mainEntity"] = _faq.Select(f => new Dictionary<string, object>
+                    {
+                        ["@type"] = "Question", ["name"] = f.Q,
+                        ["acceptedAnswer"] = new Dictionary<string, object> { ["@type"] = "Answer", ["text"] = f.A },
+                    }).ToArray(),
+                },
+            },
+        };
+    }
+}

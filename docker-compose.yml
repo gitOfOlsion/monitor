@@ -93,10 +93,12 @@ services:
       Seq__Url:               http://seq:5341
       # Public origin used for canonical URLs, the sitemap and social previews
       PublicUrl:              ${PUBLIC_URL:-https://monitorhubs.net}
-      # Optional search-console ownership codes (leave empty if unused)
-      GoogleSiteVerification: ${GOOGLE_SITE_VERIFICATION:-}
-      BingSiteVerification:   ${BING_SITE_VERIFICATION:-}
-      YandexVerification:     ${YANDEX_VERIFICATION:-}
+      # Optional search-console ownership codes & analytics (leave empty if unused)
+      GoogleSiteVerification:   ${GOOGLE_SITE_VERIFICATION:-}
+      BingSiteVerification:     ${BING_SITE_VERIFICATION:-}
+      YandexVerification:       ${YANDEX_VERIFICATION:-}
+      CloudflareAnalyticsToken: ${CLOUDFLARE_ANALYTICS_TOKEN:-}
+      OrganizationSameAs:       ${ORGANIZATION_SAME_AS:-}
     volumes:
       - web_keys:/var/lib/pm-web-keys
     healthcheck:
