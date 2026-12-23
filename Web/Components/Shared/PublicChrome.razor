@@ -1,0 +1,38 @@
+@* Shared header + footer chrome for public SEO / documentation landing pages. *@
+<div class="pm-landing">
+    <header class="pm-landing-nav">
+        <a class="pm-landing-brand" href="/" aria-label="Peripheral Monitor home">
+            <span class="pm-brand-mark"><Icon Name="logo" Size="20" /></span>
+            <span>Peripheral Monitor</span>
+        </a>
+        <nav class="pm-landing-nav-actions" aria-label="Site">
+            <a href="/remote-desktop" class="pm-landing-nav-link">Remote Desktop</a>
+            <a href="/usb-monitoring" class="pm-landing-nav-link">USB Monitoring</a>
+            <a href="/pc-security-audit" class="pm-landing-nav-link">Security Audit</a>
+            <a href="/architecture-security" class="pm-landing-nav-link">Security Model</a>
+            <a href="/login" class="pm-landing-nav-link">Sign in</a>
+            <a href="/demo" class="pm-btn pm-btn-primary pm-btn-sm">Try a demo</a>
+        </nav>
+    </header>
+
+    <main>
+        @ChildContent
+    </main>
+
+    <footer class="pm-landing-footer">
+        <nav class="pm-footer-links" aria-label="Footer">
+            <a href="/">Home</a>
+            <a href="/remote-desktop">Remote Desktop</a>
+            <a href="/usb-monitoring">USB Monitoring</a>
+            <a href="/pc-security-audit">PC Security Audit</a>
+            <a href="/architecture-security">Architecture &amp; Security</a>
+            <a href="/demo">Free demo</a>
+            <a href="/login">Sign in</a>
+        </nav>
+        <span>© @DateTime.UtcNow.Year Peripheral Monitor (MonitorHubs)</span>
+    </footer>
+</div>
+
+@code {
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+}

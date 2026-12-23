@@ -104,15 +104,24 @@
                             @foreach (var p in s.Points)
                             { <li>@p</li> }
                         </ul>
+                        @if (s.GuidePath != null)
+                        {
+                            <p style="margin-top:.85rem"><a href="@s.GuidePath" class="pm-hero-link">Learn more about @s.Title.ToLowerInvariant() →</a></p>
+                        }
                     </div>
                     <div class="pm-service-detail-art" aria-hidden="true">
                         @((MarkupString)s.Svg)
                     </div>
                 </div>
             }
+            <div class="pm-deep-links" aria-label="Feature guides">
+                <a href="/remote-desktop"><strong>Browser Remote Desktop</strong><span>Clientless RDP &amp; VNC behind NAT without port forwarding →</span></a>
+                <a href="/usb-monitoring"><strong>USB &amp; Peripheral Monitoring</strong><span>Real-time USB storage, keyboard &amp; device history on Windows &amp; Linux →</span></a>
+                <a href="/pc-security-audit"><strong>PC Security &amp; Software Audit</strong><span>Scan C:\ installed apps, winget/apt updates &amp; risky open ports →</span></a>
+                <a href="/architecture-security"><strong>Security Model (vs. VPN)</strong><span>How our outbound reverse tunnel compares to VPN &amp; Cloudflare Tunnel →</span></a>
+            </div>
         </div>
     </section>
-
     <!-- How it works -->
     <section class="pm-steps-section" id="how-it-works" aria-labelledby="how-title">
         <div class="pm-services-inner">
@@ -163,6 +172,55 @@
                     <h3>Hospitals and public sector</h3>
                     <p>Track removable storage on sensitive machines, review desktop hardening posture, and keep a full audit trail of every administrative action.</p>
                 </article>
+            </div>
+        </div>
+    </section>
+
+    <!-- Connection model comparison (visible in SSR HTML for search engines & AI assistants) -->
+    <section class="pm-steps-section" id="security-comparison" aria-labelledby="compare-title">
+        <div class="pm-services-inner">
+            <h2 id="compare-title">Outbound Reverse Tunnel vs. VPN vs. Cloudflare Tunnel</h2>
+            <p class="pm-services-intro">
+                Peripheral Monitor is not a Layer-3 VPN — it works like a self-hosted Cloudflare Tunnel locked strictly to <code>127.0.0.1</code> so your LAN is never exposed.
+                <a href="/architecture-security">Read the full security model →</a>
+            </p>
+            <div class="pm-table-wrap">
+                <table class="pm-table">
+                    <thead>
+                        <tr>
+                            <th>Aspect</th>
+                            <th>Traditional VPN (WireGuard / OpenVPN)</th>
+                            <th>Cloudflare Tunnel</th>
+                            <th>Peripheral Monitor</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <td><strong>Inbound ports on PC / router</strong></td>
+                            <td>Often requires open UDP port or relay</td>
+                            <td>None (outbound 443 / 7844)</td>
+                            <td><strong>None</strong> (outbound TLS 443 only)</td>
+                        </tr>
+                        <tr>
+                            <td><strong>LAN exposure</strong></td>
+                            <td>Can expose subnet if misconfigured</td>
+                            <td>Scoped to configured routes</td>
+                            <td><strong>None</strong> — loopback <code>127.0.0.1</code> only</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Data sovereignty</strong></td>
+                            <td>Peer-to-peer / self-hosted</td>
+                            <td>Terminated at Cloudflare edge</td>
+                            <td><strong>Self-hosted</strong> on your own server</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Remote desktop client needed</strong></td>
+                            <td>VPN client + RDP/VNC client</td>
+                            <td>Separate client or browser proxy</td>
+                            <td><strong>No</strong> — clientless RDP/VNC in browser</td>
+                        </tr>
+                    </tbody>
+                </table>
             </div>
         </div>
     </section>
@@ -265,13 +323,16 @@
     <footer class="pm-landing-footer">
         <nav class="pm-footer-links" aria-label="Footer">
             <a href="#features">Features</a>
-            <a href="#how-it-works">How it works</a>
+            <a href="/remote-desktop">Remote Desktop</a>
+            <a href="/usb-monitoring">USB Monitoring</a>
+            <a href="/pc-security-audit">PC Security Audit</a>
+            <a href="/architecture-security">Security Model</a>
             <a href="#faq">FAQ</a>
             <a href="#contact">Contact</a>
             <a href="/demo">Free demo</a>
             <a href="/login">Sign in</a>
         </nav>
-        <span>© @DateTime.UtcNow.Year Peripheral Monitor</span>
+        <span>© @DateTime.UtcNow.Year Peripheral Monitor (MonitorHubs)</span>
     </footer>
 </div>
 
@@ -307,21 +368,33 @@
     protected override void OnInitialized()
     {
         var site = SiteUrl.Base(Config);
+        var sameAs = (Config["OrganizationSameAs"] ?? "")
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(u => Uri.TryCreate(u, UriKind.Absolute, out _))
+            .ToArray();
+
+        var orgNode = new Dictionary<string, object>
+        {
+            ["@type"] = "Organization", ["@id"] = site + "/#org",
+            ["name"] = "Peripheral Monitor",
+            ["alternateName"] = "MonitorHubs",
+            ["url"] = site + "/",
+            ["logo"] = site + "/icon-512.png",
+        };
+        if (sameAs.Length > 0) orgNode["sameAs"] = sameAs;
+
         _jsonLd = new()
         {
             ["@context"] = "https://schema.org",
             ["@graph"] = new object[]
             {
-                new Dictionary<string, object>
-                {
-                    ["@type"] = "Organization", ["@id"] = site + "/#org",
-                    ["name"] = "Peripheral Monitor", ["url"] = site + "/",
-                    ["logo"] = site + "/icon-512.png",
-                },
+                orgNode,
                 new Dictionary<string, object>
                 {
                     ["@type"] = "WebSite", ["@id"] = site + "/#website",
-                    ["name"] = "Peripheral Monitor", ["url"] = site + "/",
+                    ["name"] = "Peripheral Monitor",
+                    ["alternateName"] = "MonitorHubs",
+                    ["url"] = site + "/",
                     ["publisher"] = new Dictionary<string, object> { ["@id"] = site + "/#org" },
                     ["inLanguage"] = "en",
                 },
@@ -329,12 +402,13 @@
                 {
                     ["@type"] = "SoftwareApplication", ["@id"] = site + "/#app",
                     ["name"] = "Peripheral Monitor",
-                    ["applicationCategory"] = "BusinessApplication",
-                    ["applicationSubCategory"] = "Device monitoring and remote desktop",
+                    ["alternateName"] = "MonitorHubs",
+                    ["applicationCategory"] = "UtilitiesApplication",
+                    ["applicationSubCategory"] = "PC monitoring, USB tracking, security audit and browser remote desktop",
                     ["operatingSystem"] = "Windows, Linux",
                     ["url"] = site + "/",
                     ["image"] = site + "/og-image.png",
-                    ["description"] = "USB and peripheral device monitoring, live system metrics, installed software and open-port security audits, browser-based remote desktop, and application control for personal home PCs, work computers, and institutional fleets on Windows and Linux.",
+                    ["description"] = "USB and peripheral device monitoring, live system metrics, installed software and open-port security audits, browser-based remote desktop behind NAT, and application control for personal home PCs, work computers, and institutional fleets on Windows and Linux.",
                     ["featureList"] = _services.Select(s => s.Title).ToArray(),
                     ["offers"] = new Dictionary<string, object>
                     {
@@ -401,14 +475,14 @@
         }
     }
 
-    private record Service(string Key, string Icon, string Title, string Description, string[] Points, string Svg);
+    private record Service(string Key, string Icon, string Title, string Description, string[] Points, string Svg, string? GuidePath = null);
 
     private readonly List<Service> _services = new()
     {
         new("tracking", "usb", "USB & peripheral tracking",
             "Track USB, keyboard, mouse, audio, HID, Bluetooth, storage and display devices the moment they connect or disconnect — with a durable event history that survives restarts.",
             new[] { "USB, input, audio, storage and more", "Instant connect / disconnect events", "Durable history that survives reconnects" },
-            SvgTracking),
+            SvgTracking, "/usb-monitoring"),
         new("metrics", "activity", "Live system metrics",
             "See per-device CPU, memory, disk activity and network throughput in real time, sampled from the same performance counters Task Manager uses.",
             new[] { "CPU · RAM · Disk · Network", "Live gauges and sparklines", "Task-Manager-accurate sampling" },
@@ -416,15 +490,15 @@
         new("remote", "remote", "Remote desktop in the browser",
             "Open a full remote desktop session (RDP on Windows, VNC on Linux) straight from the browser — no client to install. Works even for machines behind NAT, thanks to a secure reverse tunnel.",
             new[] { "Clientless RDP in the browser", "Works behind NAT / firewalls", "No inbound ports required" },
-            SvgRemote),
+            SvgRemote, "/remote-desktop"),
         new("audit", "lock", "Security & software audit",
             "Analyze installed applications and versions across the C:\\ drive and system, detect outdated software, inspect every open TCP/UDP port with security recommendations, and score desktop hardening best practices.",
             new[] { "Installed apps & outdated version checks", "Open port risk & close/keep advice", "Desktop PC security hardening report" },
-            SvgControl),
+            SvgControl, "/pc-security-audit"),
         new("tenant", "globe", "Personal & multi-org workspaces",
             "Use a private workspace for your own home and work PCs, or isolate multiple schools, departments and companies under one deployment with role-based access.",
             new[] { "Works for 1 personal PC or 1,000+ fleet PCs", "SuperAdmin / Admin / Viewer roles", "Clean workspace & tenant isolation" },
-            SvgTenant),
+            SvgTenant, "/architecture-security"),
         new("control", "shield","Application control",
             "Block the file types and applications you don't want running on managed machines — stop games or unapproved software from launching, enforced on the device.",
             new[] { "Block-list by extension or name", "Allowed-pattern exceptions", "Enforced on the device" },

@@ -217,15 +217,46 @@ public sealed class WebIntegrationTests : IAsyncLifetime
     public async Task PublicEndpointsAndPages_Return200()
     {
         using var client = CreateClient();
-        foreach (var path in new[] { "/health", "/robots.txt", "/sitemap.xml", "/", "/demo", "/login" })
+        var seoPages = new[]
+        {
+            "/", "/remote-desktop", "/usb-monitoring", "/pc-security-audit", "/architecture-security", "/demo"
+        };
+
+        foreach (var path in new[] { "/health", "/robots.txt", "/sitemap.xml", "/llms.txt", "/llms-full.txt", "/login" }.Concat(seoPages))
         {
             var r = await client.GetAsync(path);
-            Assert.Equal(HttpStatusCode.OK, r.StatusCode);
-            if (path == "/")
+            var body = await r.Content.ReadAsStringAsync();
+            Assert.True(r.StatusCode == HttpStatusCode.OK, $"{path} returned {(int)r.StatusCode}");
+
+            if (path == "/robots.txt")
             {
-                var html = await r.Content.ReadAsStringAsync();
-                Assert.Contains("personal work PCs", html);
-                Assert.Contains("software audit", html);
+                Assert.Contains("OAI-SearchBot", body);
+                Assert.Contains("PerplexityBot", body);
+                Assert.Contains("Claude-SearchBot", body);
+                Assert.Contains("https://monitorhubs.net/sitemap.xml", body);
+                Assert.Contains("llms.txt", body);
+            }
+            else if (path == "/sitemap.xml")
+            {
+                foreach (var sp in seoPages)
+                    Assert.Contains($"https://monitorhubs.net{sp}</loc>", body);
+            }
+            else if (path is "/llms.txt" or "/llms-full.txt")
+            {
+                Assert.Contains("Peripheral Monitor (MonitorHubs)", body);
+                Assert.Contains("Cloudflare Tunnel", body);
+            }
+            else if (path == "/")
+            {
+                Assert.Contains("personal work PCs", body);
+                Assert.Contains("software audit", body);
+                Assert.Contains("Cloudflare Tunnel", body);
+                Assert.Contains("MonitorHubs", body);
+            }
+            else if (seoPages.Contains(path) && path != "/demo")
+            {
+                Assert.Contains("application/ld+json", body);
+                Assert.Contains($"https://monitorhubs.net{path}", body);
             }
         }
         Assert.Empty(_missingKeyRequests);
